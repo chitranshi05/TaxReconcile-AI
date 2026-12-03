@@ -1,13 +1,63 @@
 import type { DocumentMetadata, DocumentUploadResponse } from '../types/api'
-import { requestJson } from './apiClient'
+import { ApiError, requestJson } from './apiClient'
 
-export function uploadDocument(file: File): Promise<DocumentUploadResponse> {
+export function uploadDocument(
+  file: File,
+  onProgress?: (percent: number) => void,
+): Promise<DocumentUploadResponse> {
   const formData = new FormData()
   formData.append('file', file)
 
-  return requestJson<DocumentUploadResponse>('/api/documents/upload', {
-    method: 'POST',
-    body: formData,
+  const baseUrl = (import.meta.env.VITE_API_BASE_URL?.trim() || 'http://127.0.0.1:8000').replace(/\/+$/, '')
+  const requestUrl = import.meta.env.DEV ? '/api/documents/upload' : `${baseUrl}/api/documents/upload`
+  const token =
+    typeof window !== 'undefined'
+      ? localStorage.getItem('token') ||
+        localStorage.getItem('access_token') ||
+        sessionStorage.getItem('token') ||
+        sessionStorage.getItem('access_token')
+      : null
+
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest()
+    xhr.open('POST', requestUrl, true)
+    xhr.setRequestHeader('Accept', 'application/json')
+    if (token) {
+      xhr.setRequestHeader('Authorization', `Bearer ${token}`)
+    }
+
+    xhr.upload.onprogress = (event) => {
+      if (event.lengthComputable && onProgress) {
+        const percent = Math.min(100, Math.round((event.loaded / event.total) * 100))
+        onProgress(percent)
+      }
+    }
+
+    xhr.onload = () => {
+      let body: unknown
+      try {
+        body = xhr.responseText ? JSON.parse(xhr.responseText) : undefined
+      } catch {
+        body = undefined
+      }
+
+      if (xhr.status >= 200 && xhr.status < 300) {
+        onProgress?.(100)
+        resolve(body as DocumentUploadResponse)
+      } else {
+        const detail =
+          typeof body === 'object' && body !== null && 'detail' in body && typeof (body as { detail: unknown }).detail === 'string'
+            ? (body as { detail: string }).detail
+            : `The backend request failed with status ${xhr.status}.`
+        reject(new ApiError(detail, xhr.status, body))
+      }
+    }
+
+    xhr.onerror = () => {
+      reject(new ApiError('Unable to reach the backend. Check VITE_API_BASE_URL and the server status.', null))
+    }
+
+    xhr.send(formData)
   })
 }
 

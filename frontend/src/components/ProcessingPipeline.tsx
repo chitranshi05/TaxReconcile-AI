@@ -36,7 +36,10 @@ export function ProcessingPipeline({
     setProgress(20)
 
     try {
-      const res = await triggerPipeline(documentId, null, false)
+      const res = await triggerPipeline(documentId, null, false, '2024-25', (stage, pct) => {
+        setActiveStage(stage)
+        setProgress(pct)
+      })
       if (res.results) {
         setLastResults(res.results)
         setActiveStage('COMPLETED')

@@ -12,6 +12,8 @@ type UploadState = 'idle' | 'dragging' | 'uploading' | 'success' | 'error'
 
 export function UploadPanel({ onUploaded }: UploadPanelProps) {
   const [uploadState, setUploadState] = useState<UploadState>('idle')
+  const [progress, setProgress] = useState<number>(0)
+  const [uploadingFileName, setUploadingFileName] = useState<string>('')
   const [message, setMessage] = useState<string>('')
   const fileInputRef = useRef<HTMLInputElement>(null)
 
@@ -37,20 +39,26 @@ export function UploadPanel({ onUploaded }: UploadPanelProps) {
 
   async function submitFile(file: File) {
     setUploadState('uploading')
+    setProgress(0)
+    setUploadingFileName(file.name)
     setMessage('')
 
     try {
-      const result = await uploadDocument(file)
+      const result = await uploadDocument(file, (pct) => setProgress(pct))
+      setProgress(100)
       setUploadState('success')
       setMessage(`"${result.filename}" uploaded successfully. ID: ${result.document_id.slice(-8)}`)
       onUploaded?.(result.document_id, result.filename)
 
       setTimeout(() => {
         setUploadState('idle')
+        setProgress(0)
+        setUploadingFileName('')
         setMessage('')
       }, 3500)
     } catch (err: unknown) {
       setUploadState('error')
+      setProgress(0)
       setMessage(err instanceof Error ? err.message : 'Upload failed. Please try again.')
       setTimeout(() => setUploadState('idle'), 4500)
     }
@@ -93,8 +101,35 @@ export function UploadPanel({ onUploaded }: UploadPanelProps) {
 
         {isUploading ? (
           <>
-            <div className="dropzone-title">Encrypting & Uploading Statement…</div>
-            <div className="dropzone-sub">Streamed to isolated disk storage with cryptographic hash</div>
+            <div className="dropzone-title">
+              Uploading {uploadingFileName || 'Statement'}… {progress}%
+            </div>
+            <div
+              style={{
+                width: '100%',
+                maxWidth: '320px',
+                height: '8px',
+                backgroundColor: 'var(--bg-subtle, rgba(0,0,0,0.08))',
+                borderRadius: '999px',
+                overflow: 'hidden',
+                margin: '10px auto',
+                border: '1px solid var(--border-subtle, rgba(0,0,0,0.12))',
+              }}
+            >
+              <div
+                style={{
+                  width: `${progress}%`,
+                  height: '100%',
+                  backgroundColor: 'var(--brand-green, #183a37)',
+                  transition: 'width 120ms ease-out',
+                }}
+              />
+            </div>
+            <div className="dropzone-sub">
+              {progress < 100
+                ? 'Streaming to isolated disk storage with cryptographic hash'
+                : 'Finalizing intake & queuing automated pipeline…'}
+            </div>
           </>
         ) : uploadState === 'success' ? (
           <>
