@@ -28,6 +28,11 @@ class UserResponse(BaseModel):
     role: str = "USER"
 
 
+class RegisterResponse(UserResponse):
+    access_token: str
+    token_type: str = "bearer"
+
+
 class ManagedUserResponse(UserResponse):
     is_active: bool
     created_at: datetime | None = None

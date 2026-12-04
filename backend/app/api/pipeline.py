@@ -19,6 +19,7 @@ from pydantic import BaseModel, Field
 
 from app.api.documents import _get_owned_document
 from app.database.mongodb import get_database
+from app.file_formats import SUPPORTED_FILE_TYPE_LABELS, SUPPORTED_PIPELINE_FILE_TYPES
 from app.services.auth_dependencies import get_current_user
 from app.services.processing_pipeline import (
     PIPELINE_MESSAGES,
@@ -65,6 +66,8 @@ def _build_status_payload(document: dict) -> dict:
         "job_id": document.get("pipeline_job_id") or f"job_{document_id}",
         "document_id": document_id,
         "stage": stage,
+        "state": document.get("pipeline_state"),
+        "failed_stage": document.get("pipeline_failed_stage"),
         "progress": progress,
         "message": document.get("pipeline_message") or PIPELINE_MESSAGES.get(stage, stage),
         "error": document.get("pipeline_error"),
@@ -83,10 +86,10 @@ def trigger_processing_pipeline(
     Supports background execution (returns QUEUED immediately) or synchronous execution.
     """
     document = _get_owned_document(request.document_id, current_user)
-    if document.get("file_type") not in {"CSV", "XLSX", "JSON"}:
+    if document.get("file_type") not in SUPPORTED_PIPELINE_FILE_TYPES:
         raise HTTPException(
             status_code=400,
-            detail="Pipeline processing currently supports CSV, XLSX, and JSON files only.",
+            detail=f"Pipeline processing currently supports {SUPPORTED_FILE_TYPE_LABELS} files only.",
         )
 
     if request.paired_document_id:
@@ -97,20 +100,40 @@ def trigger_processing_pipeline(
     owner_id = document.get("owner_id") or str(current_user["_id"])
     job_id = f"job_{request.document_id}"
 
-    if request.run_in_background:
-        get_database().documents.update_one(
-            {"_id": ObjectId(request.document_id)},
-            {
-                "$set": {
-                    "pipeline_status": "QUEUED",
-                    "pipeline_progress": PIPELINE_PROGRESS["QUEUED"],
-                    "pipeline_message": PIPELINE_MESSAGES["QUEUED"],
-                    "pipeline_job_id": job_id,
-                    "pipeline_error": None,
-                    "pipeline_status_updated_at": datetime.now(timezone.utc),
-                }
+    claim_result = get_database().documents.update_one(
+        {
+            "_id": ObjectId(request.document_id),
+            "pipeline_state": {"$nin": ["QUEUED", "PROCESSING"]},
+            "status": {"$ne": "PENDING"},
+            "staged_cleanup_claim": {"$exists": False},
+        },
+        {
+            "$set": {
+                "pipeline_status": "QUEUED",
+                "pipeline_state": "QUEUED",
+                "pipeline_stage": "QUEUED",
+                "pipeline_progress": PIPELINE_PROGRESS["QUEUED"],
+                "pipeline_message": PIPELINE_MESSAGES["QUEUED"],
+                "pipeline_job_id": job_id,
+                "pipeline_error": None,
+                "pipeline_failed_stage": None,
+                "pipeline_status_updated_at": datetime.now(timezone.utc),
             },
+            "$unset": {
+                "staged_at": "",
+                "staged_expires_at": "",
+                "pipeline_results": "",
+                "pipeline_completed_at": "",
+            },
+        },
+    )
+    if claim_result.matched_count != 1:
+        raise HTTPException(
+            status_code=409,
+            detail="This document already has a queued or running pipeline job.",
         )
+
+    if request.run_in_background:
         background_tasks.add_task(
             run_document_pipeline,
             request.document_id,
@@ -202,6 +225,8 @@ def get_pipeline_results(
         "job_id": payload["job_id"],
         "document_id": document_id,
         "stage": payload["stage"],
+        "state": payload["state"],
+        "failed_stage": payload["failed_stage"],
         "progress": payload["progress"],
         "results": results,
     }
@@ -219,6 +244,8 @@ def get_document_pipeline(
         "job_id": payload["job_id"],
         "document_id": document_id,
         "stage": payload["stage"],
+        "state": payload["state"],
+        "failed_stage": payload["failed_stage"],
         "progress": payload["progress"],
         "message": payload["message"],
         "error": payload["error"],

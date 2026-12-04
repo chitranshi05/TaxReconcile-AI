@@ -7,7 +7,10 @@ endpoints, and GET /api/findings/* endpoints.
 """
 
 import io
+from pathlib import Path
 
+import app.services.processing_pipeline as pipeline_service
+from bson import ObjectId
 
 def _make_bank_csv() -> bytes:
     lines = [
@@ -54,6 +57,7 @@ def test_auto_process_upload_runs_full_pipeline_and_persists_enrichment(client, 
     status1 = client.get(f"/api/documents/{doc1_id}/status", headers=auth_headers)
     assert status1.status_code == 200
     assert status1.json()["pipeline_status"] == "PIPELINE_COMPLETE"
+    assert status1.json()["pipeline_state"] == "COMPLETED"
     assert status1.json()["progress"] == 100
     assert status1.json()["has_results"] is True
 
@@ -138,3 +142,80 @@ def test_manual_pipeline_trigger_sync_and_document_endpoint(client, auth_headers
     assert doc_pipe.status_code == 200
     assert doc_pipe.json()["stage"] == "PIPELINE_COMPLETE"
     assert doc_pipe.json()["results"]["saved_transactions"] == 11
+
+
+def test_pipeline_failure_keeps_progress_below_100_and_reports_failed_stage(
+    client, auth_headers, monkeypatch
+):
+    upload = client.post(
+        "/api/documents/upload",
+        files={"file": ("bank.csv", io.BytesIO(_make_bank_csv()), "text/csv")},
+        headers=auth_headers,
+    )
+    document_id = upload.json()["document_id"]
+
+    def fail_anomaly_detection(**kwargs):
+        raise RuntimeError("internal implementation detail")
+
+    monkeypatch.setattr(pipeline_service, "detect_anomalies", fail_anomaly_detection)
+    response = client.post(
+        "/api/pipeline/trigger",
+        json={"document_id": document_id, "run_in_background": False},
+        headers=auth_headers,
+    )
+    assert response.status_code == 400
+
+    status = client.get(f"/api/pipeline/document/{document_id}", headers=auth_headers).json()
+    assert status["stage"] == "PIPELINE_FAILED"
+    assert status["state"] == "FAILED"
+    assert status["failed_stage"] == "DETECTING_ANOMALIES"
+    assert 0 < status["progress"] < 100
+    assert "internal implementation detail" not in status["error"]
+    assert "anomaly detection" in status["error"]
+
+
+def test_pipeline_trigger_rejects_a_second_active_job(client, auth_headers, test_database):
+    upload = client.post(
+        "/api/documents/upload",
+        files={"file": ("bank.csv", io.BytesIO(_make_bank_csv()), "text/csv")},
+        headers=auth_headers,
+    )
+    document_id = upload.json()["document_id"]
+    test_database.documents.update_one(
+        {"_id": ObjectId(document_id)},
+        {"$set": {"pipeline_state": "PROCESSING"}},
+    )
+
+    response = client.post(
+        "/api/pipeline/trigger",
+        json={"document_id": document_id},
+        headers=auth_headers,
+    )
+    assert response.status_code == 409
+
+
+def test_sample_statement_preview_then_explicit_pipeline_processing(client, auth_headers):
+    sample_path = Path(__file__).resolve().parents[1] / "sample_statement.csv"
+    upload = client.post(
+        "/api/documents/upload?stage_for_review=true",
+        files={"file": ("sample_statement.csv", sample_path.read_bytes(), "text/csv")},
+        headers=auth_headers,
+    )
+    assert upload.status_code == 201
+    document_id = upload.json()["document_id"]
+    assert upload.json()["pipeline_status"] == "UPLOADED"
+
+    preview = client.get(f"/api/documents/{document_id}/inspect", headers=auth_headers)
+    assert preview.status_code == 200
+    assert preview.json()["sheets"][0]["rows"] == 3
+    assert preview.json()["sheets"][0]["sample"][0]["Narration"] == "Salary"
+
+    processed = client.post(
+        "/api/pipeline/trigger",
+        json={"document_id": document_id, "run_in_background": False},
+        headers=auth_headers,
+    )
+    assert processed.status_code == 200, processed.json()
+    assert processed.json()["stage"] == "PIPELINE_COMPLETE"
+    assert processed.json()["results"]["extraction"]["valid_rows"] == 2
+    assert processed.json()["results"]["normalized_transactions"] == 2

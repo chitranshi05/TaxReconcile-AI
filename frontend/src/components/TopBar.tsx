@@ -1,4 +1,4 @@
-import { RefreshCwIcon, SunIcon, MoonIcon } from './Icons'
+import { LogOutIcon, MoonIcon, RefreshCwIcon, SunIcon, UserIcon } from './Icons'
 import type { HealthResponse } from '../types/api'
 
 interface TopBarProps {
@@ -6,7 +6,8 @@ interface TopBarProps {
   pageSubtitle?: string
   health: HealthResponse['status'] | 'loading'
   onRefreshHealth?: () => void
-  onOpenAuth?: () => void
+  onLogout?: () => void
+  userName?: string
   isAuthenticated?: boolean
   theme?: 'light' | 'dark'
   onToggleTheme?: () => void
@@ -17,7 +18,8 @@ export function TopBar({
   pageSubtitle,
   health,
   onRefreshHealth,
-  onOpenAuth,
+  onLogout,
+  userName,
   isAuthenticated = false,
   theme = 'light',
   onToggleTheme,
@@ -72,9 +74,20 @@ export function TopBar({
           )}
         </div>
 
-        <button className="topbar-btn" onClick={onOpenAuth}>
-          {isAuthenticated ? 'Session Active' : 'Sign In / Register'}
-        </button>
+        {isAuthenticated && (
+          <>
+            <div className="system-status-indicator" title="Authenticated session">
+              <UserIcon size={13} />
+              <span>{userName || 'Authenticated'}</span>
+            </div>
+            {onLogout && (
+              <button type="button" className="topbar-btn" onClick={onLogout}>
+                <LogOutIcon size={14} />
+                <span>Logout</span>
+              </button>
+            )}
+          </>
+        )}
       </div>
     </header>
   )

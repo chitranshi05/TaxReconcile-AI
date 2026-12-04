@@ -21,7 +21,8 @@ Security notes
 """
 
 import uuid
-from datetime import datetime, timezone
+import logging
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pandas as pd
@@ -31,6 +32,11 @@ from app.services.audit_service import log_audit_event
 
 from app.config import settings
 from app.database.mongodb import get_database
+from app.file_formats import (
+    SUPPORTED_FILE_TYPES,
+    SUPPORTED_FILE_TYPE_LABELS,
+    SUPPORTED_PIPELINE_FILE_TYPES,
+)
 from app.models.document import create_document
 from app.schemas.document import DocumentMetadataResponse
 from app.services.auth_dependencies import get_current_user
@@ -90,17 +96,13 @@ from app.schemas.missing_income import (
 
 
 router = APIRouter(prefix="/api/documents", tags=["Documents"])
+logger = logging.getLogger(__name__)
 
 UPLOAD_DIR = Path(__file__).resolve().parents[2] / "uploads"
 UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+STAGED_UPLOAD_TTL = timedelta(hours=24)
 
-ALLOWED_FILE_TYPES = {
-    "csv": "CSV",
-    "xlsx": "XLSX",
-    "xls": "XLS",
-    "pdf": "PDF",
-    "json": "JSON",
-}
+ALLOWED_FILE_TYPES = SUPPORTED_FILE_TYPES
 
 
 def _get_owned_document(document_id: str, current_user: dict) -> dict:
@@ -130,6 +132,46 @@ def _get_owned_document(document_id: str, current_user: dict) -> dict:
     return document
 
 
+def cleanup_expired_staged_documents(now: datetime | None = None) -> int:
+    """Remove expired, unprocessed staged uploads and their stored files."""
+    db = get_database()
+    expired = db.documents.find(
+        {"staged_expires_at": {"$lte": now or datetime.now(timezone.utc)}}
+    )
+    removed = 0
+    for document in expired:
+        claim_filter = {
+            "_id": document["_id"],
+            "staged_expires_at": {"$lte": now or datetime.now(timezone.utc)},
+            "staged_cleanup_claim": {"$exists": False},
+            "pipeline_state": {"$nin": ["QUEUED", "PROCESSING"]},
+        }
+        claimed = db.documents.update_one(
+            claim_filter,
+            {"$set": {"staged_cleanup_claim": True}},
+        )
+        if claimed.matched_count != 1:
+            continue
+
+        filename = document.get("filename")
+        if filename:
+            path = UPLOAD_DIR / Path(filename).name
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                logger.exception("Unable to remove expired staged upload %s", document.get("_id"))
+                db.documents.update_one(
+                    {"_id": document["_id"], "staged_cleanup_claim": True},
+                    {"$unset": {"staged_cleanup_claim": ""}},
+                )
+                continue
+        deleted = db.documents.delete_one(
+            {"_id": document["_id"], "staged_cleanup_claim": True}
+        )
+        removed += deleted.deleted_count
+    return removed
+
+
 # ── Upload ────────────────────────────────────────────────────────────────────
 
 
@@ -137,6 +179,10 @@ def _get_owned_document(document_id: str, current_user: dict) -> dict:
 async def upload_document(
     background_tasks: BackgroundTasks,
     file: UploadFile = File(...),
+    stage_for_review: bool = Query(
+        default=False,
+        description="Keep the upload staged for preview before processing.",
+    ),
     auto_process: bool = Query(
         default=False,
         description="Automatically run the full analysis pipeline in the background after upload.",
@@ -144,6 +190,11 @@ async def upload_document(
     current_user: dict = Depends(get_current_user),
 ):
     """Upload a financial document and optionally queue automated pipeline processing."""
+    if stage_for_review and auto_process:
+        raise HTTPException(
+            status_code=400,
+            detail="A staged document cannot be processed automatically.",
+        )
     if not file.filename:
         raise HTTPException(status_code=400, detail="No file selected.")
 
@@ -154,7 +205,7 @@ async def upload_document(
         raise HTTPException(
             status_code=400,
             detail=f"Unsupported file type: .{extension}. "
-            f"Allowed: {', '.join(ALLOWED_FILE_TYPES)}",
+            f"Allowed: {SUPPORTED_FILE_TYPE_LABELS}",
         )
 
     file_type = ALLOWED_FILE_TYPES[extension]
@@ -195,6 +246,9 @@ async def upload_document(
             source="USER",
             owner_id=str(current_user["_id"]),
         )
+        if stage_for_review:
+            document["staged_at"] = datetime.now(timezone.utc)
+            document["staged_expires_at"] = datetime.now(timezone.utc) + STAGED_UPLOAD_TTL
 
         result = get_database().documents.insert_one(document)
         log_audit_event(
@@ -223,16 +277,19 @@ async def upload_document(
     document_id = str(result.inserted_id)
     owner_id = str(current_user["_id"])
 
-    pipeline_supported = file_type in {"CSV", "XLSX", "JSON"}
+    pipeline_supported = file_type in SUPPORTED_PIPELINE_FILE_TYPES
     if auto_process and pipeline_supported:
         get_database().documents.update_one(
             {"_id": result.inserted_id},
             {
                 "$set": {
                     "pipeline_status": "QUEUED",
+                    "pipeline_state": "QUEUED",
+                    "pipeline_stage": "QUEUED",
                     "pipeline_progress": PIPELINE_PROGRESS["QUEUED"],
                     "pipeline_message": PIPELINE_MESSAGES["QUEUED"],
                     "pipeline_job_id": f"job_{document_id}",
+                    "pipeline_failed_stage": None,
                     "pipeline_status_updated_at": datetime.now(timezone.utc),
                 }
             },
@@ -326,6 +383,8 @@ def get_document_status(
         "job_id": document.get("pipeline_job_id") or f"job_{document_id}",
         "status": document.get("status", "UPLOADED"),
         "pipeline_status": pipeline_status,
+        "pipeline_state": document.get("pipeline_state"),
+        "pipeline_failed_stage": document.get("pipeline_failed_stage"),
         "progress": progress,
         "message": document.get("pipeline_message") or PIPELINE_MESSAGES.get(pipeline_status, pipeline_status),
         "reconciliation_id": document.get("reconciliation_id"),
@@ -346,11 +405,10 @@ def inspect_document(
     Preview the column structure and validate sample rows of a document.
 
     Returns sheet names, column list, detected column mapping (e.g. which
-    column is the "date", "amount", etc.), and validation results for the
-    first 5 rows.
+    column is the "date", "amount", etc.), and validation results for up to
+    the first 20 rows.
 
-    Only CSV and Excel files are supported here. PDF and JSON inspection
-    will be added when those parsers are integrated.
+    CSV, XLSX, and JSON files can be previewed before processing.
     """
     document = _get_owned_document(document_id, current_user)
 
@@ -476,10 +534,10 @@ def process_document(
             detail="Document not found.",
         )
 
-    if document.get("file_type") not in {"CSV", "XLSX", "JSON"}:
+    if document.get("file_type") not in SUPPORTED_PIPELINE_FILE_TYPES:
         raise HTTPException(
             status_code=400,
-            detail="Processing currently supports CSV, XLSX, and JSON files only.",
+            detail=f"Processing currently supports {SUPPORTED_FILE_TYPE_LABELS} files only.",
         )
 
     owner_id = document.get("owner_id")
@@ -509,6 +567,8 @@ def process_document(
         )
 
     status_query = {"_id": ObjectId(document_id)}
+    status_query["pipeline_state"] = {"$nin": ["QUEUED", "PROCESSING"]}
+    status_query["staged_cleanup_claim"] = {"$exists": False}
     if "status" in document:
         status_query["status"] = document["status"]
     else:
@@ -520,7 +580,8 @@ def process_document(
             "$set": {
                 "status": "PENDING",
                 "status_updated_at": datetime.now(timezone.utc),
-            }
+            },
+            "$unset": {"staged_at": "", "staged_expires_at": ""},
         },
     )
     if claim_result.matched_count != 1:

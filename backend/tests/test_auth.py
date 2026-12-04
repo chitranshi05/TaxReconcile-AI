@@ -42,7 +42,7 @@ def login(client, email=None, password=None):
 # ── Registration ──────────────────────────────────────────────────────────────
 
 def test_register_success(client):
-    """A new user gets 201 with id, name, email, role."""
+    """A new user gets 201 with id, name, email, role, and an immediate access_token."""
     response = register(client)
     assert response.status_code == 201
 
@@ -51,9 +51,20 @@ def test_register_success(client):
     assert body["name"] == VALID_USER["name"]
     assert body["role"] == "USER"
     assert "id" in body
+    assert "access_token" in body
+    assert body["token_type"] == "bearer"
+    assert len(body["access_token"]) > 20
     # Password hash must never appear in the response
     assert "password" not in body
     assert "hashed_password" not in body
+
+    # Token returned on registration immediately authenticates protected endpoints
+    me_resp = client.get(
+        "/api/auth/me",
+        headers={"Authorization": f"Bearer {body['access_token']}"},
+    )
+    assert me_resp.status_code == 200
+    assert me_resp.json()["email"] == VALID_USER["email"]
 
 
 def test_register_duplicate_email(client):
@@ -226,3 +237,27 @@ def test_permissions_admin_has_user_permissions():
     assert user_perms.issubset(admin_perms), (
         f"ADMIN is missing USER permissions: {user_perms - admin_perms}"
     )
+
+
+# ── Logout & Token Revocation ────────────────────────────────────────────────
+
+def test_logout_revokes_token_and_blocks_protected_routes(client):
+    """After POST /api/auth/logout, the revoked token is rejected with 401."""
+    reg_body = register(client).json()
+    token = reg_body["access_token"]
+    headers = {"Authorization": f"Bearer {token}"}
+
+    assert client.get("/api/auth/me", headers=headers).status_code == 200
+    assert client.get("/api/documents/", headers=headers).status_code == 200
+
+    logout_res = client.post("/api/auth/logout", headers=headers)
+    assert logout_res.status_code == 200
+
+    assert client.get("/api/auth/me", headers=headers).status_code == 401
+    assert client.get("/api/documents/", headers=headers).status_code == 401
+
+
+def test_protected_endpoints_require_authentication(client):
+    """Unauthenticated access to protected routes returns 401."""
+    assert client.get("/api/documents/").status_code == 401
+    assert client.get("/api/reconciliation").status_code == 401

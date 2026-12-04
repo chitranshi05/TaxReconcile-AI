@@ -1,3 +1,5 @@
+import type { SUPPORTED_UPLOAD_FORMATS } from '../constants/fileFormats'
+
 export interface ApiRootResponse {
   message: string
   status: 'success'
@@ -8,7 +10,7 @@ export interface HealthResponse {
   database: 'connected' | 'disconnected'
 }
 
-export type SupportedUploadFileType = 'CSV' | 'XLSX' | 'XLS' | 'PDF' | 'JSON'
+export type SupportedUploadFileType = (typeof SUPPORTED_UPLOAD_FORMATS)[number]['label']
 
 export interface DocumentUploadResponse {
   message: string
@@ -32,6 +34,8 @@ export interface DocumentMetadata {
   uploaded_at?: string
   error_message?: string
   pipeline_status?: string | null
+  pipeline_state?: 'QUEUED' | 'PROCESSING' | 'COMPLETED' | 'FAILED' | null
+  pipeline_failed_stage?: string | null
   pipeline_progress?: number | null
   reconciliation_id?: string | null
 }

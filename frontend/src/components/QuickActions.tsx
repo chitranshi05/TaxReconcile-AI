@@ -1,3 +1,5 @@
+import { SUPPORTED_UPLOAD_LABELS } from '../constants/fileFormats'
+
 interface QuickActionsProps {
   onNavigate: (page: string) => void
   onUpload?: () => void
@@ -25,7 +27,7 @@ export function QuickActions({ onNavigate, onUpload }: QuickActionsProps) {
           <div>
             <div style={{ fontWeight: 600 }}>Ingest Statement</div>
             <div style={{ fontSize: '11px', opacity: 0.8, marginTop: '2px' }}>
-              Upload CSV or Excel file
+              Upload {SUPPORTED_UPLOAD_LABELS} file
             </div>
           </div>
         </button>

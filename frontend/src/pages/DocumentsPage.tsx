@@ -95,7 +95,7 @@ export function DocumentsPage({ onNavigate, onSelectDocumentForTransactions }: D
       )}
 
       {/* Upload Zone */}
-      <UploadPanel onUploaded={() => refresh()} />
+      <UploadPanel onUploaded={() => refresh()} onNavigate={onNavigate} />
 
       {/* Documents Registry */}
       <DocumentsTable

@@ -84,7 +84,7 @@ export function AuthModal({ isOpen, onClose, onSuccess }: AuthModalProps) {
             style={{ flex: 1 }}
             onClick={() => setTab('REGISTER')}
           >
-            Register
+            Sign Up
           </button>
         </div>
 
@@ -150,7 +150,7 @@ export function AuthModal({ isOpen, onClose, onSuccess }: AuthModalProps) {
               style={{ width: '100%', padding: '10px' }}
               disabled={loading}
             >
-              {loading ? 'Authenticating…' : tab === 'LOGIN' ? 'Enter Ledger' : 'Register Account'}
+              {loading ? 'Authenticating…' : tab === 'LOGIN' ? 'Enter Ledger' : 'Sign Up'}
             </button>
           </div>
         </form>

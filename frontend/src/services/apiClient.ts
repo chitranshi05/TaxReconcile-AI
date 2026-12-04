@@ -1,5 +1,33 @@
 import type { ApiErrorResponse, ApiValidationIssue } from '../types/api'
 
+export const AUTH_UNAUTHORIZED_EVENT = 'taxreconcile:unauthorized'
+
+export function getStoredToken(): string | null {
+  if (typeof window === 'undefined') return null
+  return (
+    localStorage.getItem('token') ||
+    localStorage.getItem('access_token') ||
+    sessionStorage.getItem('token') ||
+    sessionStorage.getItem('access_token')
+  )
+}
+
+export function setStoredToken(token: string): void {
+  if (typeof window === 'undefined') return
+  localStorage.setItem('token', token)
+  localStorage.removeItem('access_token')
+  sessionStorage.removeItem('token')
+  sessionStorage.removeItem('access_token')
+}
+
+export function clearStoredToken(): void {
+  if (typeof window === 'undefined') return
+  localStorage.removeItem('token')
+  localStorage.removeItem('access_token')
+  sessionStorage.removeItem('token')
+  sessionStorage.removeItem('access_token')
+}
+
 export class ApiError extends Error {
   readonly statusCode: number | null
   readonly responseBody?: unknown
@@ -53,13 +81,7 @@ export async function requestJson<TResponse>(
   const headers = new Headers(options.headers)
   headers.set('Accept', 'application/json')
 
-  const token =
-    typeof window !== 'undefined'
-      ? localStorage.getItem('token') ||
-        localStorage.getItem('access_token') ||
-        sessionStorage.getItem('token') ||
-        sessionStorage.getItem('access_token')
-      : null
+  const token = getStoredToken()
 
   if (token && !headers.has('Authorization')) {
     headers.set('Authorization', `Bearer ${token}`)
@@ -80,6 +102,17 @@ export async function requestJson<TResponse>(
   const responseBody: unknown = await response.json().catch(() => undefined)
 
   if (!response.ok) {
+    if (
+      response.status === 401 &&
+      !path.startsWith('/api/auth/login') &&
+      !path.startsWith('/api/auth/register') &&
+      !path.startsWith('/api/auth/logout') &&
+      typeof window !== 'undefined'
+    ) {
+      clearStoredToken()
+      window.dispatchEvent(new CustomEvent(AUTH_UNAUTHORIZED_EVENT))
+    }
+
     throw new ApiError(
       getErrorMessage(responseBody, response.status),
       response.status,

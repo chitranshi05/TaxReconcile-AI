@@ -1,24 +1,23 @@
 import type { DocumentMetadata, DocumentUploadResponse } from '../types/api'
-import { ApiError, requestJson } from './apiClient'
+import { AUTH_UNAUTHORIZED_EVENT, ApiError, clearStoredToken, getStoredToken, requestJson } from './apiClient'
 
 export function uploadDocument(
   file: File,
   onProgress?: (percent: number) => void,
-  autoProcess: boolean = true,
+  autoProcess: boolean = false,
+  stageForReview: boolean = false,
 ): Promise<DocumentUploadResponse> {
   const formData = new FormData()
   formData.append('file', file)
 
-  const query = autoProcess ? '?auto_process=true' : ''
+  const queryParams = new URLSearchParams()
+  if (autoProcess) queryParams.set('auto_process', 'true')
+  if (stageForReview) queryParams.set('stage_for_review', 'true')
+  const queryString = queryParams.toString()
+  const query = queryString ? `?${queryString}` : ''
   const baseUrl = (import.meta.env.VITE_API_BASE_URL?.trim() || 'http://127.0.0.1:8000').replace(/\/+$/, '')
   const requestUrl = import.meta.env.DEV ? `/api/documents/upload${query}` : `${baseUrl}/api/documents/upload${query}`
-  const token =
-    typeof window !== 'undefined'
-      ? localStorage.getItem('token') ||
-        localStorage.getItem('access_token') ||
-        sessionStorage.getItem('token') ||
-        sessionStorage.getItem('access_token')
-      : null
+  const token = getStoredToken()
 
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest()
@@ -47,6 +46,10 @@ export function uploadDocument(
         onProgress?.(100)
         resolve(body as DocumentUploadResponse)
       } else {
+        if (xhr.status === 401 && typeof window !== 'undefined') {
+          clearStoredToken()
+          window.dispatchEvent(new CustomEvent(AUTH_UNAUTHORIZED_EVENT))
+        }
         const detail =
           typeof body === 'object' && body !== null && 'detail' in body && typeof (body as { detail: unknown }).detail === 'string'
             ? (body as { detail: string }).detail
@@ -142,6 +145,8 @@ export function getDocumentStatus(documentId: string): Promise<{
   document_id: string
   job_id: string
   status: string
+  pipeline_state?: string | null
+  pipeline_failed_stage?: string | null
   pipeline_status: string
   progress: number
   message: string

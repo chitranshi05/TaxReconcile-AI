@@ -36,6 +36,7 @@ export interface PipelineResults {
   financial_year: string
   saved_transactions: number
   extraction?: PipelineExtractionMetrics
+  normalized_transactions?: number
   duplicates?: {
     duplicate_count?: number
     duplicate_groups_count?: number
@@ -101,6 +102,8 @@ export interface PipelineStatus {
   job_id: string
   document_id: string
   stage: string
+  state?: 'QUEUED' | 'PROCESSING' | 'COMPLETED' | 'FAILED' | null
+  failed_stage?: string | null
   progress: number
   message: string
   error?: string | null
@@ -112,12 +115,14 @@ export async function triggerPipeline(
   pairedDocumentId?: string | null,
   runInBackground: boolean = true,
   financialYear: string = '2025-26',
-  onProgress?: (stage: string, progress: number, message?: string) => void,
+  onProgress?: (stage: string, progress: number, message?: string, failedStage?: string | null) => void,
 ): Promise<{
   message: string
   job_id: string
   document_id: string
   stage: string
+  state?: 'QUEUED' | 'PROCESSING' | 'COMPLETED' | 'FAILED' | null
+  failed_stage?: string | null
   progress: number
   results?: PipelineResults | null
 }> {
@@ -159,20 +164,21 @@ export async function triggerPipeline(
 
 export async function pollPipelineUntilDone(
   jobId: string,
-  onProgress?: (stage: string, progress: number, message?: string) => void,
+  onProgress?: (stage: string, progress: number, message?: string, failedStage?: string | null) => void,
   maxAttempts: number = 120,
   intervalMs: number = 700,
 ): Promise<PipelineResults> {
   for (let i = 0; i < maxAttempts; i++) {
     const status = await getPipelineStatus(jobId)
-    onProgress?.(status.stage, status.progress, status.message)
+    onProgress?.(status.stage, status.progress, status.message, status.failed_stage)
 
     if (status.stage === 'PIPELINE_COMPLETE') {
       const res = await getPipelineResults(jobId)
       return res.results
     }
     if (status.stage === 'PIPELINE_FAILED') {
-      throw new Error(status.error || status.message || 'Pipeline processing failed.')
+      const failedStage = status.failed_stage ? `Failed during ${status.failed_stage}. ` : ''
+      throw new Error(status.error || `${failedStage}${status.message || 'Pipeline processing failed.'}`)
     }
     await new Promise((resolve) => setTimeout(resolve, intervalMs))
   }
@@ -187,6 +193,8 @@ export function getPipelineResults(jobId: string): Promise<{
   job_id: string
   document_id: string
   stage: string
+  state?: 'QUEUED' | 'PROCESSING' | 'COMPLETED' | 'FAILED' | null
+  failed_stage?: string | null
   progress: number
   results: PipelineResults
 }> {
@@ -197,6 +205,8 @@ export function getDocumentPipeline(documentId: string): Promise<{
   job_id: string
   document_id: string
   stage: string
+  state?: 'QUEUED' | 'PROCESSING' | 'COMPLETED' | 'FAILED' | null
+  failed_stage?: string | null
   progress: number
   message?: string
   error?: string | null

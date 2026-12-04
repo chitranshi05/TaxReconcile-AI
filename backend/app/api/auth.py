@@ -1,5 +1,8 @@
 
+from datetime import datetime, timezone
+
 from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi.security import HTTPAuthorizationCredentials
 from bson import ObjectId
 from pymongo.errors import DuplicateKeyError
 
@@ -7,6 +10,7 @@ from app.database.mongodb import get_database
 from app.models.user import create_user
 from app.schemas.auth import (
     ManagedUserResponse,
+    RegisterResponse,
     UserRegister,
     UserLogin,
     TokenResponse,
@@ -17,8 +21,10 @@ from app.services.auth_service import (
     hash_password,
     verify_password,
     create_access_token,
+    decode_access_token,
+    get_token_identifier,
 )
-from app.services.auth_dependencies import get_current_user
+from app.services.auth_dependencies import bearer_scheme, get_current_user
 from app.services.permissions import require_role
 from app.services.audit_service import log_audit_event
 
@@ -38,7 +44,7 @@ def _managed_user_response(user: dict) -> ManagedUserResponse:
 
 
 
-@router.post("/register", response_model=UserResponse, status_code=201)
+@router.post("/register", response_model=RegisterResponse, status_code=201)
 def register(payload: UserRegister):
     database = get_database()
     users = database["users"]
@@ -48,7 +54,7 @@ def register(payload: UserRegister):
         raise HTTPException(status_code=409, detail="Email already registered")
 
     user = create_user(
-        name=payload.name,
+        name=payload.name.strip(),
         email=email,
         hashed_password=hash_password(payload.password),
     )
@@ -58,11 +64,15 @@ def register(payload: UserRegister):
     except DuplicateKeyError:
         raise HTTPException(status_code=409, detail="Email already registered")
 
-    return UserResponse(
-        id=str(result.inserted_id),
+    user_id = str(result.inserted_id)
+    token = create_access_token(user_id)
+
+    return RegisterResponse(
+        id=user_id,
         name=user["name"],
         email=user["email"],
         role=user["role"],
+        access_token=token,
     )
 
 
@@ -87,6 +97,36 @@ def login(payload: UserLogin):
 
     token = create_access_token(str(user["_id"]))
     return TokenResponse(access_token=token)
+
+@router.post("/logout", status_code=200)
+def logout(
+    credentials: HTTPAuthorizationCredentials = Depends(bearer_scheme),
+    user=Depends(get_current_user),
+):
+    """Invalidate the caller's current JWT so it cannot be reused after logout."""
+    token = credentials.credentials
+    payload = decode_access_token(token)
+    token_id = get_token_identifier(token, payload)
+    exp_claim = payload.get("exp")
+    if isinstance(exp_claim, (int, float)):
+        expires_at = datetime.fromtimestamp(exp_claim, tz=timezone.utc)
+    else:
+        expires_at = datetime.now(timezone.utc)
+
+    get_database()["revoked_tokens"].update_one(
+        {"jti": token_id},
+        {
+            "$set": {
+                "jti": token_id,
+                "user_id": str(user["_id"]),
+                "revoked_at": datetime.now(timezone.utc),
+                "expires_at": expires_at,
+            }
+        },
+        upsert=True,
+    )
+    return {"message": "Logged out successfully"}
+
 
 @router.get("/me", response_model=UserResponse)
 def get_me(user=Depends(get_current_user)):

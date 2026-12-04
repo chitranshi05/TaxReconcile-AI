@@ -1,4 +1,4 @@
-import { requestJson } from './apiClient'
+import { AUTH_UNAUTHORIZED_EVENT, clearStoredToken, getStoredToken, requestJson } from './apiClient'
 
 export interface ReconciliationSummary {
   total_bank_transactions: number
@@ -66,7 +66,7 @@ export async function downloadReconciliationReport(
   reconciliationId: string,
   format: 'xlsx' | 'pdf',
 ): Promise<void> {
-  const token = localStorage.getItem('token') || sessionStorage.getItem('token')
+  const token = getStoredToken()
   const headers: Record<string, string> = {}
   if (token) headers['Authorization'] = `Bearer ${token}`
 
@@ -80,6 +80,10 @@ export async function downloadReconciliationReport(
   })
 
   if (!response.ok) {
+    if (response.status === 401 && typeof window !== 'undefined') {
+      clearStoredToken()
+      window.dispatchEvent(new CustomEvent(AUTH_UNAUTHORIZED_EVENT))
+    }
     throw new Error(`Report download failed with status ${response.status}`)
   }
 

@@ -18,9 +18,11 @@ import io
 import json
 import os
 import tempfile
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
+from bson import ObjectId
 from openpyxl import Workbook
 import pytest
 
@@ -70,6 +72,17 @@ def test_upload_rejects_unsupported_extension(client, auth_headers):
     )
     assert response.status_code == 400
     assert "Unsupported" in response.json()["detail"]
+
+
+@pytest.mark.parametrize("filename", ["statement.xls", "statement.pdf"])
+def test_upload_rejects_formats_without_transaction_parsers(client, auth_headers, filename):
+    response = client.post(
+        "/api/documents/upload",
+        files={"file": (filename, io.BytesIO(b"sample"), "application/octet-stream")},
+        headers=auth_headers,
+    )
+    assert response.status_code == 400
+    assert response.json()["detail"].endswith("Allowed: CSV, XLSX, JSON")
 
 
 def test_upload_rejects_empty_file(client, auth_headers):
@@ -189,9 +202,11 @@ def test_excel_and_json_documents_process_through_api(client, auth_headers):
     )
     assert excel_upload.status_code == 201
     excel_id = excel_upload.json()["document_id"]
-    assert client.get(
+    excel_preview = client.get(
         f"/api/documents/{excel_id}/inspect", headers=auth_headers
-    ).status_code == 200
+    )
+    assert excel_preview.status_code == 200
+    assert excel_preview.json()["sheets"][0]["sample"][0]["Description"] == "Excel transaction"
     excel_process = client.post(
         f"/api/documents/{excel_id}/process", headers=auth_headers
     )
@@ -369,3 +384,62 @@ def test_inspect_csv(client, auth_headers, tmp_path, monkeypatch):
         assert "validation" in sheet
     finally:
         doc_module.UPLOAD_DIR = original_dir
+
+
+def test_staged_json_preview_and_expiry_cleanup(client, auth_headers, test_database, tmp_path):
+    import app.api.documents as doc_module
+
+    doc_module.UPLOAD_DIR = tmp_path
+    response = client.post(
+        "/api/documents/upload?stage_for_review=true",
+        files={
+            "file": (
+                "transactions.json",
+                json.dumps({
+                    "transactions": [
+                        {"date": "2026-04-01", "description": "Invoice", "credit": 500}
+                    ]
+                }).encode(),
+                "application/json",
+            )
+        },
+        headers=auth_headers,
+    )
+    assert response.status_code == 201
+    document_id = response.json()["document_id"]
+    stored = test_database.documents.find_one({"_id": ObjectId(document_id)})
+    file_path = tmp_path / stored["filename"]
+    assert file_path.exists()
+    assert stored["staged_expires_at"] > datetime.now(timezone.utc).replace(tzinfo=None)
+
+    preview = client.get(f"/api/documents/{document_id}/inspect", headers=auth_headers)
+    assert preview.status_code == 200
+    assert preview.json()["sheets"][0]["sample"][0]["description"] == "Invoice"
+
+    test_database.documents.update_one(
+        {"_id": stored["_id"]},
+        {"$set": {"staged_expires_at": datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(minutes=1)}},
+    )
+    assert doc_module.cleanup_expired_staged_documents() == 1
+    assert not file_path.exists()
+    assert test_database.documents.find_one({"_id": stored["_id"]}) is None
+
+
+def test_cancel_staged_upload_removes_its_file(client, auth_headers, test_database, tmp_path):
+    import app.api.documents as doc_module
+
+    doc_module.UPLOAD_DIR = tmp_path
+    upload = client.post(
+        "/api/documents/upload?stage_for_review=true",
+        files={"file": ("statement.csv", io.BytesIO(make_csv_bytes()), "text/csv")},
+        headers=auth_headers,
+    )
+    document_id = upload.json()["document_id"]
+    stored = test_database.documents.find_one({"_id": ObjectId(document_id)})
+    file_path = tmp_path / stored["filename"]
+    assert file_path.exists()
+
+    deleted = client.delete(f"/api/documents/{document_id}", headers=auth_headers)
+    assert deleted.status_code == 200
+    assert not file_path.exists()
+    assert test_database.documents.find_one({"_id": stored["_id"]}) is None

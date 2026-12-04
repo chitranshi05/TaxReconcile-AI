@@ -1,3 +1,4 @@
+import json
 from pathlib import Path
 
 import pandas as pd
@@ -28,19 +29,19 @@ def inspect_file(file_path: str):
                     str(column)
                     for column in dataframe.columns
                 ],
-                "sample": dataframe.head(5).fillna("").to_dict(
+                "sample": dataframe.head(20).fillna("").to_dict(
                     orient="records"
                 )
             }
         ]
 
-    if extension in [".xlsx", ".xls"]:
+    if extension == ".xlsx":
 
         try:
             sheets = pd.read_excel(
                 path,
                 sheet_name=None,
-                engine="openpyxl" if extension == ".xlsx" else None,
+                engine="openpyxl",
             )
         except Exception as error:
             raise ValueError(f"Unable to read Excel workbook: {error}") from error
@@ -57,13 +58,37 @@ def inspect_file(file_path: str):
                         str(column)
                         for column in dataframe.columns
                     ],
-                    "sample": dataframe.head(5).fillna("").to_dict(
+                    "sample": dataframe.head(20).fillna("").to_dict(
                         orient="records"
                     )
                 }
             )
 
         return result
+
+    if extension == ".json":
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError, OSError) as error:
+            raise ValueError(f"Unable to read JSON file: {error}") from error
+
+        if not isinstance(data, dict) or set(data) != {"transactions"}:
+            raise ValueError('JSON must be an object containing only a "transactions" array.')
+        transactions = data["transactions"]
+        if not isinstance(transactions, list) or not transactions:
+            raise ValueError('"transactions" must be a non-empty array.')
+        if any(not isinstance(transaction, dict) for transaction in transactions):
+            raise ValueError("Each transaction must be a JSON object.")
+
+        columns = list(dict.fromkeys(key for transaction in transactions for key in transaction))
+        return [
+            {
+                "sheet_name": "transactions",
+                "rows": len(transactions),
+                "columns": columns,
+                "sample": transactions[:20],
+            }
+        ]
 
     raise ValueError(
         f"Unsupported file type: {extension}"

@@ -22,7 +22,7 @@ class DocumentMetadataResponse(BaseModel):
 
     id           : MongoDB ObjectId as a string.
     filename     : The original filename the user uploaded (not the UUID-prefixed stored name).
-    file_type    : CSV | XLSX | XLS | PDF | JSON
+    file_type     : CSV | XLSX | JSON
     document_type: Broad category (OTHER, BANK_STATEMENT, INVOICE, …)
     status       : UPLOADED | PENDING | PROCESSED | FAILED
     owner_id     : The owning user's MongoDB _id as a string.
@@ -37,7 +37,9 @@ class DocumentMetadataResponse(BaseModel):
     owner_id: str
     uploaded_at: Optional[datetime] = None
     pipeline_status: Optional[str] = None
+    pipeline_state: Optional[str] = None
     pipeline_progress: Optional[int] = None
+    pipeline_failed_stage: Optional[str] = None
     reconciliation_id: Optional[str] = None
 
     model_config = {"from_attributes": True}

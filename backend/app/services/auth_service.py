@@ -1,5 +1,7 @@
 
+import hashlib
 import os
+import uuid
 from pathlib import Path
 from datetime import datetime, timedelta, timezone
 
@@ -42,10 +44,19 @@ def create_access_token(user_id: str) -> str:
 
     payload = {
         "sub": str(user_id),
+        "jti": uuid.uuid4().hex,
         "exp": expires_at,
         "iat": now,
     }
     return jwt.encode(payload, SECRET_KEY, algorithm=ALGORITHM)
+
+
+def get_token_identifier(token: str, payload: dict) -> str:
+    """Return a stable unique key for a JWT (preferring its jti claim)."""
+    jti = payload.get("jti")
+    if isinstance(jti, str) and jti:
+        return jti
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
 
 
 def decode_access_token(token: str) -> dict:

@@ -31,9 +31,10 @@ python -m uvicorn app.main:app --host 0.0.0.0 --port 8000
 ```
 
 Uploads are stored under `backend/uploads`. Ensure that directory is writable
-and persisted by the deployment. CSV, XLSX, and JSON files can be processed;
-PDF and legacy XLS files can be uploaded but are not transaction-processing
-formats. Reconciliation reports are available as XLSX and PDF.
+and persisted by the deployment. CSV, XLSX, and JSON statements are supported
+for preview and transaction processing. Legacy XLS and PDF statements are not
+accepted. Dashboard review uploads expire after 24 hours if they are not
+processed or cancelled. Reconciliation reports are available as XLSX and PDF.
 
 ## Tests
 

@@ -18,13 +18,20 @@ interface DashboardPageProps {
 export function DashboardPage({ onNavigate, onUpload, onSelectDocumentForTransactions }: DashboardPageProps) {
   const [documents, setDocuments] = useState<DocumentMetadata[]>([])
   const [reconciliations, setReconciliations] = useState<ReconciliationRun[]>([])
+  const [pipelineTarget, setPipelineTarget] = useState<{ id: string; filename: string } | null>(null)
   const [loading, setLoading] = useState(true)
 
   function load() {
     setLoading(true)
     Promise.allSettled([listDocuments(), listReconciliations()])
       .then(([docsRes, recRes]) => {
-        if (docsRes.status === 'fulfilled') setDocuments(docsRes.value)
+        if (docsRes.status === 'fulfilled') {
+          setDocuments(docsRes.value)
+          setPipelineTarget((current) => current || (() => {
+            const active = docsRes.value.find((doc) => doc.pipeline_state)
+            return active ? { id: active.id, filename: active.filename } : null
+          })())
+        }
         if (recRes.status === 'fulfilled') setReconciliations(recRes.value.reconciliations || [])
       })
       .finally(() => setLoading(false))
@@ -72,10 +79,14 @@ export function DashboardPage({ onNavigate, onUpload, onSelectDocumentForTransac
 
       {/* Row 2 – Upload Intake + Pipeline */}
       <div className="two-col-grid">
-        <UploadPanel onUploaded={() => load()} />
+        <UploadPanel
+          onUploaded={() => load()}
+          onPipelineStarted={(id, filename) => setPipelineTarget({ id, filename })}
+          onNavigate={onNavigate}
+        />
         <ProcessingPipeline
-          documentId={documents[0]?.id}
-          documentName={documents[0]?.filename}
+          documentId={pipelineTarget?.id}
+          documentName={pipelineTarget?.filename}
           onPipelineCompleted={() => load()}
         />
       </div>

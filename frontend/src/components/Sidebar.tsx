@@ -8,6 +8,7 @@ import {
   ReportIcon,
   SettingsIcon,
   LockIcon,
+  LogOutIcon,
 } from './Icons'
 
 export interface NavItem {
@@ -22,6 +23,8 @@ interface SidebarProps {
   onNavigate: (page: string) => void
   userName?: string
   userRole?: string
+  userEmail?: string
+  onLogout?: () => void
 }
 
 const PRIMARY_NAV: NavItem[] = [
@@ -37,7 +40,14 @@ const AUDIT_NAV: NavItem[] = [
   { id: 'settings', label: 'Settings & Access', icon: SettingsIcon },
 ]
 
-export function Sidebar({ activePage, onNavigate, userName = 'Auditor', userRole = 'USER' }: SidebarProps) {
+export function Sidebar({
+  activePage,
+  onNavigate,
+  userName = 'Auditor',
+  userRole = 'USER',
+  userEmail,
+  onLogout,
+}: SidebarProps) {
   return (
     <aside className="sidebar" aria-label="Main navigation">
       <div>
@@ -95,12 +105,28 @@ export function Sidebar({ activePage, onNavigate, userName = 'Auditor', userRole
         <div className="institution-tag">
           <div className="institution-info">
             <span className="institution-name">{userName}</span>
-            <span className="institution-jurisdiction">{userRole} · Secure Session</span>
+            <span className="institution-jurisdiction">
+              {userEmail ? `${userEmail} · ${userRole}` : `${userRole} · Secure Session`}
+            </span>
           </div>
-          <span className="institution-lock">
+          <span className="institution-lock" title="Authenticated session">
             <LockIcon size={13} />
           </span>
         </div>
+
+        {onLogout && (
+          <div className="sidebar-session-actions">
+            <button
+              type="button"
+              id="btn-sidebar-logout"
+              className="sidebar-logout-btn"
+              onClick={onLogout}
+            >
+              <LogOutIcon size={14} />
+              <span>Logout</span>
+            </button>
+          </div>
+        )}
       </div>
     </aside>
   )

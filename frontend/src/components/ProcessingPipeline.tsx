@@ -6,6 +6,7 @@ import {
   type PipelineResults,
 } from '../services/pipeline'
 import { CheckIcon, ReconcileIcon } from './Icons'
+import { SUPPORTED_UPLOAD_LABELS } from '../constants/fileFormats'
 
 interface ProcessingPipelineProps {
   documentId?: string
@@ -14,12 +15,14 @@ interface ProcessingPipelineProps {
 }
 
 const STAGES = [
-  { key: 'EXTRACTING', step: '01', title: 'Extraction & Validation', desc: 'CSV, XLSX & JSON parser' },
-  { key: 'NORMALIZING', step: '02', title: 'Normalization & Classification', desc: 'Entity cleanup, channel & tax head' },
-  { key: 'DETECTING_DUPLICATES', step: '03', title: 'Deduplication', desc: 'Signature & collision detection' },
-  { key: 'DETECTING_ANOMALIES', step: '04', title: 'IQR & Isolation Forest ML', desc: 'Statistical + multivariate anomalies' },
-  { key: 'TAX_VALIDATION', step: '05', title: 'Indian Tax & Reconciliation', desc: 'IT Act rules & multi-pass matching' },
-  { key: 'GENERATING_FINDINGS', step: '06', title: 'Findings, Confidence & Risk', desc: 'Portfolio findings & health grade' },
+  { key: 'EXTRACTING', step: '01', title: 'Extraction & Validation', desc: `${SUPPORTED_UPLOAD_LABELS} transaction parsing` },
+  { key: 'NORMALIZING', step: '02', title: 'Normalization & Classification', desc: 'Entity cleanup and financial categorization' },
+  { key: 'DETECTING_DUPLICATES', step: '03', title: 'Deduplication', desc: 'Transaction signature detection' },
+  { key: 'DETECTING_ANOMALIES', step: '04', title: 'IQR & Isolation Forest', desc: 'Statistical and multivariate anomaly checks' },
+  { key: 'TAX_VALIDATION', step: '05', title: 'Indian Tax Validation', desc: 'Tax rule validation and TDS analysis' },
+  { key: 'RECONCILING', step: '06', title: 'Reconciliation', desc: 'Bank-to-ledger matching when a partner exists' },
+  { key: 'GENERATING_FINDINGS', step: '07', title: 'Findings & Risk Analysis', desc: 'Portfolio findings and risk scores' },
+  { key: 'PERSISTING_RESULTS', step: '08', title: 'Final Persistence & Report Preparation', desc: 'Persist results before marking completion' },
 ]
 
 const ACTIVE_BACKEND_STAGES = new Set([
@@ -36,6 +39,7 @@ const ACTIVE_BACKEND_STAGES = new Set([
   'TDS_ANALYSIS',
   'GENERATING_FINDINGS',
   'SCORING_RISK',
+  'PERSISTING_RESULTS',
 ])
 
 function mapBackendStageToGroup(stage: string): string {
@@ -53,12 +57,16 @@ function mapBackendStageToGroup(stage: string): string {
     case 'ML_ANOMALY_DETECTION':
       return 'DETECTING_ANOMALIES'
     case 'TAX_VALIDATION':
+      return 'TAX_VALIDATION'
     case 'RECONCILING':
     case 'TDS_ANALYSIS':
-      return 'TAX_VALIDATION'
+      return 'RECONCILING'
     case 'GENERATING_FINDINGS':
     case 'SCORING_RISK':
       return 'GENERATING_FINDINGS'
+    case 'PERSISTING_RESULTS':
+    case 'PIPELINE_COMPLETE':
+      return 'PERSISTING_RESULTS'
     default:
       return stage
   }
@@ -75,6 +83,7 @@ export function ProcessingPipeline({
   const [progress, setProgress] = useState<number>(0)
   const [lastResults, setLastResults] = useState<PipelineResults | null>(null)
   const [errorMsg, setErrorMsg] = useState<string>('')
+  const [failedStage, setFailedStage] = useState<string>('')
 
   useEffect(() => {
     if (!documentId) {
@@ -82,10 +91,16 @@ export function ProcessingPipeline({
       setProgress(0)
       setLastResults(null)
       setErrorMsg('')
+      setFailedStage('')
+      setIsRunning(false)
       return
     }
 
     let cancelled = false
+    setLastResults(null)
+    setErrorMsg('')
+    setFailedStage('')
+    setIsRunning(false)
 
     async function syncDocumentPipeline() {
       if (!documentId) return
@@ -94,6 +109,7 @@ export function ProcessingPipeline({
         if (cancelled) return
 
         setActiveStage(state.stage)
+        setFailedStage(state.failed_stage || '')
         setProgress(state.progress)
         setStatusText(state.message || '')
         setErrorMsg(state.error || '')
@@ -103,10 +119,11 @@ export function ProcessingPipeline({
           setIsRunning(false)
         } else if (ACTIVE_BACKEND_STAGES.has(state.stage)) {
           setIsRunning(true)
-          const results = await pollPipelineUntilDone(state.job_id, (stage, pct, msg) => {
+          const results = await pollPipelineUntilDone(state.job_id, (stage, pct, msg, failed) => {
             if (cancelled) return
             setActiveStage(stage)
-            setProgress(pct)
+            setProgress(Math.min(pct, 99))
+            setFailedStage(failed || '')
             if (msg) setStatusText(msg)
           })
           if (!cancelled) {
@@ -120,8 +137,11 @@ export function ProcessingPipeline({
           setLastResults(state.results || null)
           setIsRunning(false)
         }
-      } catch {
-        // Document may not be inspectable yet or offline
+      } catch (error: unknown) {
+        if (!cancelled) {
+          setIsRunning(false)
+          setErrorMsg(error instanceof Error ? error.message : 'Unable to load pipeline status.')
+        }
       }
     }
 
@@ -139,9 +159,10 @@ export function ProcessingPipeline({
     setProgress(5)
 
     try {
-      const res = await triggerPipeline(documentId, null, true, '2025-26', (stage, pct, msg) => {
+      const res = await triggerPipeline(documentId, null, true, '2025-26', (stage, pct, msg, failed) => {
         setActiveStage(stage)
         setProgress(pct)
+        setFailedStage(failed || '')
         if (msg) setStatusText(msg)
       })
       if (res.results) {
@@ -160,7 +181,14 @@ export function ProcessingPipeline({
 
   function getStageStatus(stageKey: string) {
     if (activeStage === 'PIPELINE_COMPLETE' || activeStage === 'COMPLETED') return 'COMPLETED'
-    if (activeStage === 'PIPELINE_FAILED' || activeStage === 'FAILED') return 'ERROR'
+    if (activeStage === 'PIPELINE_FAILED' || activeStage === 'FAILED') {
+      const failedGroup = mapBackendStageToGroup(failedStage)
+      const stageOrder = STAGES.map((stage) => stage.key)
+      const failedIndex = stageOrder.indexOf(failedGroup)
+      const thisIndex = stageOrder.indexOf(stageKey)
+      if (thisIndex === failedIndex) return 'ERROR'
+      return failedIndex >= 0 && thisIndex < failedIndex ? 'COMPLETED' : 'READY'
+    }
 
     const mapped = mapBackendStageToGroup(activeStage)
     if (mapped === stageKey) return 'ACTIVE'
@@ -190,7 +218,7 @@ export function ProcessingPipeline({
             disabled={isRunning}
           >
             <ReconcileIcon size={13} className={isRunning ? 'spin' : ''} />
-            {isRunning ? 'Running Pipeline…' : lastResults ? 'Re-run Pipeline' : 'Run Full Pipeline'}
+            {isRunning ? 'Running Pipeline…' : activeStage === 'PIPELINE_FAILED' ? 'Retry Failed Pipeline' : lastResults ? 'Re-run Pipeline' : 'Run Full Pipeline'}
           </button>
         )}
       </div>
@@ -213,6 +241,7 @@ export function ProcessingPipeline({
             marginBottom: '14px',
           }}
         >
+          {failedStage && <strong>Failed stage: {failedStage}. </strong>}
           {errorMsg}
         </div>
       )}

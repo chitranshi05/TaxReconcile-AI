@@ -12,14 +12,18 @@ CORS:
     (localhost:5173) can reach the API.
 """
 
+import asyncio
+import logging
 from contextlib import asynccontextmanager
+from typing import Any
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from pymongo import ASCENDING
+from pymongo.collection import Collection
 
 from app.api.auth import router as auth_router
-from app.api.documents import router as documents_router
+from app.api.documents import cleanup_expired_staged_documents, router as documents_router
 from app.config import settings
 from app.database.mongodb import client, get_database
 from app.api.reconciliation import router as reconciliation_router
@@ -28,6 +32,8 @@ from app.api.tax_validation import router as tax_validation_router
 from app.api.explainability import router as explainability_router
 from app.api.findings import router as findings_router
 from app.api.pipeline import router as pipeline_router
+
+logger = logging.getLogger(__name__)
 
 
 @asynccontextmanager
@@ -38,33 +44,104 @@ async def lifespan(application: FastAPI):
     Code after yield would run at shutdown.
     """
     _create_indexes()
-    yield
+    cleanup_expired_staged_documents()
+    cleanup_task = asyncio.create_task(_cleanup_staged_uploads_periodically())
+    try:
+        yield
+    finally:
+        cleanup_task.cancel()
+        try:
+            await cleanup_task
+        except asyncio.CancelledError:
+            pass
+
+
+async def _cleanup_staged_uploads_periodically() -> None:
+    while True:
+        await asyncio.sleep(900)
+        try:
+            await asyncio.to_thread(cleanup_expired_staged_documents)
+        except Exception:
+            logger.exception("Periodic cleanup of staged uploads failed.")
 
 
 def _create_indexes() -> None:
     """Create indexes required for users, documents, and audit logs."""
     db = get_database()
 
-    db["users"].create_index(
+    _ensure_index(
+        db["users"],
         [("email", ASCENDING)],
-        unique=True,
         name="email_1",
+        unique=True,
     )
 
-    db["documents"].create_index(
+    _ensure_index(
+        db["documents"],
         [("owner_id", ASCENDING)],
         name="documents_owner_id",
     )
 
-    db["documents"].create_index(
+    _ensure_index(
+        db["documents"],
         [("status", ASCENDING)],
         name="documents_status",
     )
 
-    db["audit_logs"].create_index(
+    _ensure_index(
+        db["audit_logs"],
         [("user_id", ASCENDING), ("created_at", ASCENDING)],
         name="audit_logs_user_created",
     )
+
+    _ensure_index(
+        db["revoked_tokens"],
+        [("jti", ASCENDING)],
+        unique=True,
+        name="revoked_tokens_jti_unique",
+    )
+    _ensure_index(
+        db["revoked_tokens"],
+        [("expires_at", ASCENDING)],
+        expire_after_seconds=0,
+        name="revoked_tokens_expires_ttl",
+    )
+
+
+def _ensure_index(
+    collection: Collection,
+    keys: list[tuple[str, int]],
+    *,
+    name: str,
+    unique: bool = False,
+    expire_after_seconds: int | None = None,
+) -> None:
+    """Create an index unless an equivalent key/options index already exists."""
+    expected_keys = list(keys)
+    for existing in collection.list_indexes():
+        if list(existing["key"].items()) != expected_keys:
+            continue
+
+        same_options = (
+            bool(existing.get("unique", False)) == unique
+            and existing.get("expireAfterSeconds") == expire_after_seconds
+        )
+        if same_options:
+            return
+
+        if existing.get("name") != name:
+            raise RuntimeError(
+                f"Index {existing.get('name')!r} on {collection.name!r} "
+                f"has incompatible options for required index {name!r}."
+            )
+        break
+
+    options: dict[str, Any] = {"name": name}
+    if unique:
+        options["unique"] = True
+    if expire_after_seconds is not None:
+        options["expireAfterSeconds"] = expire_after_seconds
+    collection.create_index(expected_keys, **options)
 
 
 app = FastAPI(

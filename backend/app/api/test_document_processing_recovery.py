@@ -148,7 +148,12 @@ class TestDocumentProcessingRecovery(unittest.TestCase):
         )
         self.assertEqual(
             self.db.documents.update_one.call_args_list[0].args[0],
-            {"_id": ObjectId(self.document_id), "status": "UPLOADED"},
+            {
+                "_id": ObjectId(self.document_id),
+                "status": "UPLOADED",
+                "pipeline_state": {"$nin": ["QUEUED", "PROCESSING"]},
+                "staged_cleanup_claim": {"$exists": False},
+            },
         )
         self.assertEqual(
             self.db.documents.update_one.call_args_list[1].args[0],
@@ -399,7 +404,12 @@ class TestDocumentProcessingRecovery(unittest.TestCase):
         self.assertEqual(response["saved_transactions"], 2)
         self.assertEqual(
             self.db.documents.update_one.call_args_list[0].args[0],
-            {"_id": ObjectId(self.document_id), "status": "FAILED"},
+            {
+                "_id": ObjectId(self.document_id),
+                "status": "FAILED",
+                "pipeline_state": {"$nin": ["QUEUED", "PROCESSING"]},
+                "staged_cleanup_claim": {"$exists": False},
+            },
         )
         self.assertEqual(
             self.db.documents.update_one.call_args_list[-1].args[0],

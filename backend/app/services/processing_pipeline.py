@@ -36,6 +36,7 @@ from typing import Any
 from bson import ObjectId
 
 from app.database.mongodb import get_database
+from app.file_formats import SUPPORTED_PIPELINE_FILE_TYPES
 from app.services.audit_service import log_audit_event
 
 # ── Ingestion ────────────────────────────────────────────────────────────────
@@ -81,6 +82,7 @@ PIPELINE_STATUSES = [
     "TDS_ANALYSIS",
     "GENERATING_FINDINGS",
     "SCORING_RISK",
+    "PERSISTING_RESULTS",
     "PIPELINE_COMPLETE",
     "PIPELINE_FAILED",
 ]
@@ -100,8 +102,9 @@ PIPELINE_PROGRESS: dict[str, int] = {
     "TDS_ANALYSIS": 90,
     "GENERATING_FINDINGS": 94,
     "SCORING_RISK": 98,
+    "PERSISTING_RESULTS": 99,
     "PIPELINE_COMPLETE": 100,
-    "PIPELINE_FAILED": 100,
+    "PIPELINE_FAILED": 98,
 }
 
 PIPELINE_MESSAGES: dict[str, str] = {
@@ -119,6 +122,7 @@ PIPELINE_MESSAGES: dict[str, str] = {
     "TDS_ANALYSIS": "Checking TDS discrepancy indicators.",
     "GENERATING_FINDINGS": "Compiling findings and actionable recommendations.",
     "SCORING_RISK": "Calculating transaction and reconciliation risk scores.",
+    "PERSISTING_RESULTS": "Saving completed results and preparing reports.",
     "PIPELINE_COMPLETE": "All pipeline stages completed successfully.",
     "PIPELINE_FAILED": "Pipeline encountered an error.",
 }
@@ -138,19 +142,64 @@ def _resolve_file_path(document: dict, explicit_file_path: str | None = None) ->
 
 def _set_status(db, document_id: str, status: str, extra: dict | None = None) -> None:
     """Write pipeline_status, progress, and optional extra fields to MongoDB."""
+    pipeline_state = {
+        "QUEUED": "QUEUED",
+        "PIPELINE_COMPLETE": "COMPLETED",
+        "PIPELINE_FAILED": "FAILED",
+    }.get(status, "PROCESSING")
     update: dict[str, Any] = {
         "pipeline_status": status,
-        "pipeline_progress": PIPELINE_PROGRESS.get(status, 0),
+        "pipeline_state": pipeline_state,
         "pipeline_message": PIPELINE_MESSAGES.get(status, status),
         "pipeline_job_id": f"job_{document_id}",
         "pipeline_status_updated_at": datetime.now(timezone.utc),
     }
+    if status == "PIPELINE_FAILED":
+        current = db.documents.find_one(
+            {"_id": ObjectId(document_id)},
+            {"pipeline_progress": 1},
+        )
+        update["pipeline_progress"] = min(
+            int((current or {}).get("pipeline_progress", 0)),
+            98,
+        )
+    else:
+        update["pipeline_progress"] = PIPELINE_PROGRESS.get(status, 0)
+    if status not in {"PIPELINE_COMPLETE", "PIPELINE_FAILED"}:
+        update["pipeline_stage"] = status
     if extra:
         update.update(extra)
+    if status == "PIPELINE_FAILED" and extra and extra.get("pipeline_error"):
+        update["pipeline_message"] = extra["pipeline_error"]
     db.documents.update_one(
         {"_id": ObjectId(document_id)},
         {"$set": update},
     )
+
+
+def _failure_message(stage: str) -> str:
+    stage_labels = {
+        "EXTRACTING": "transaction extraction",
+        "NORMALIZING": "transaction normalization",
+        "CLASSIFYING": "transaction classification",
+        "SAVING_TRANSACTIONS": "transaction persistence",
+        "DETECTING_DUPLICATES": "duplicate detection",
+        "DETECTING_ANOMALIES": "statistical anomaly detection",
+        "ML_ANOMALY_DETECTION": "machine-learning anomaly detection",
+        "TAX_VALIDATION": "tax validation",
+        "RECONCILING": "reconciliation",
+        "TDS_ANALYSIS": "TDS analysis",
+        "GENERATING_FINDINGS": "findings generation",
+        "SCORING_RISK": "risk scoring",
+        "PERSISTING_RESULTS": "final result persistence",
+    }
+    stage_label = stage_labels.get(stage, "the processing pipeline")
+    if stage == "EXTRACTING":
+        return (
+            "Document processing failed during transaction extraction. "
+            "The uploaded file could not be converted into valid transaction records."
+        )
+    return f"Document processing failed during {stage_label}."
 
 
 def _serialize_tx_dates(transactions: list[dict]) -> list[dict]:
@@ -215,9 +264,14 @@ def run_document_pipeline(
             return {"status": "PIPELINE_FAILED", "error": "Document not found."}
 
         file_type = document.get("file_type", "")
-        if file_type not in {"CSV", "XLSX", "JSON"}:
+        if file_type not in SUPPORTED_PIPELINE_FILE_TYPES:
             err = f"Unsupported file type for pipeline: {file_type}"
-            _set_status(db, document_id, "PIPELINE_FAILED", {"pipeline_error": err})
+            _set_status(db, document_id, "PIPELINE_FAILED", {
+                "pipeline_error": "This file format is not supported for transaction processing.",
+                "pipeline_failed_stage": "EXTRACTING",
+                "status": "FAILED",
+                "status_updated_at": datetime.now(timezone.utc),
+            })
             return {"status": "PIPELINE_FAILED", "error": err}
 
         resolved_path = str(_resolve_file_path(document, file_path))
@@ -229,17 +283,7 @@ def run_document_pipeline(
             "XLSX": process_excel_file,
             "JSON": process_json_file,
         }[file_type]
-        try:
-            extraction = processor(resolved_path)
-        except Exception as exc:
-            _set_status(
-                db,
-                document_id,
-                "PIPELINE_FAILED",
-                {"pipeline_error": f"Extraction failed: {exc}"},
-            )
-            logger.exception("Pipeline extraction failed for %s", document_id)
-            return {"status": "PIPELINE_FAILED", "error": f"Extraction failed: {exc}"}
+        extraction = processor(resolved_path)
 
         raw_transactions: list[dict] = extraction.get("transactions", [])
         total_rows = extraction.get("total_rows", 0)
@@ -255,7 +299,12 @@ def run_document_pipeline(
 
         if not raw_transactions:
             err = "No valid transactions extracted from document."
-            _set_status(db, document_id, "PIPELINE_FAILED", {"pipeline_error": err})
+            _set_status(db, document_id, "PIPELINE_FAILED", {
+                "pipeline_error": err,
+                "pipeline_failed_stage": "EXTRACTING",
+                "status": "FAILED",
+                "status_updated_at": datetime.now(timezone.utc),
+            })
             return {"status": "PIPELINE_FAILED", "error": err}
 
         # ── 2. Normalize entity descriptions ─────────────────────────────────
@@ -268,7 +317,7 @@ def run_document_pipeline(
                 tx["counterparty_type"] = normalized.get("counterparty_type")
                 tx["clean_description"] = normalized.get("clean_description")
             except Exception as exc:
-                logger.warning("Pipeline: normalization failed for tx: %s", exc)
+                raise RuntimeError("Transaction normalization failed.") from exc
 
         # ── 3. Classify transactions ──────────────────────────────────────────
         _set_status(db, document_id, "CLASSIFYING")
@@ -276,27 +325,20 @@ def run_document_pipeline(
             classified_transactions = classify_transactions(raw_transactions)
             classification_summary = summarize_classification(classified_transactions)
         except Exception as exc:
-            logger.warning("Pipeline: classification failed for %s: %s", document_id, exc)
-            classified_transactions = raw_transactions
-            classification_summary = {}
+            raise RuntimeError("Transaction classification failed.") from exc
 
         pipeline_results["classification"] = classification_summary
+        pipeline_results["normalized_transactions"] = len(classified_transactions)
 
         # ── 4. Save transactions ──────────────────────────────────────────────
         _set_status(db, document_id, "SAVING_TRANSACTIONS")
         db.transactions.delete_many({"document_id": document_id, "owner_id": owner_id})
 
-        try:
-            saved_count = save_valid_transactions(
-                document_id=document_id,
-                owner_id=owner_id,
-                transactions=classified_transactions,
-            )
-        except Exception as exc:
-            err = f"Saving transactions failed: {exc}"
-            _set_status(db, document_id, "PIPELINE_FAILED", {"pipeline_error": err})
-            logger.exception("Pipeline: saving transactions failed for %s", document_id)
-            return {"status": "PIPELINE_FAILED", "error": err}
+        saved_count = save_valid_transactions(
+            document_id=document_id,
+            owner_id=owner_id,
+            transactions=classified_transactions,
+        )
 
         db.documents.update_one(
             {"_id": ObjectId(document_id)},
@@ -338,8 +380,7 @@ def run_document_pipeline(
                 "excluded_from_reconciliation": len(serialized_transactions) - len(deduplicated_transactions),
             }
         except Exception as exc:
-            logger.warning("Pipeline: duplicate detection failed for %s: %s", document_id, exc)
-            pipeline_results["duplicates"] = {"error": str(exc)}
+            raise RuntimeError("Duplicate detection failed.") from exc
 
         # ── 6. Statistical anomaly detection ──────────────────────────────────
         _set_status(db, document_id, "DETECTING_ANOMALIES")
@@ -353,8 +394,7 @@ def run_document_pipeline(
                 "anomalies": anomaly_result.get("anomalies", []),
             }
         except Exception as exc:
-            logger.warning("Pipeline: anomaly detection failed for %s: %s", document_id, exc)
-            pipeline_results["anomalies"] = {"error": str(exc)}
+            raise RuntimeError("Statistical anomaly detection failed.") from exc
 
         # ── 7. ML Isolation Forest anomaly detection ──────────────────────────
         _set_status(db, document_id, "ML_ANOMALY_DETECTION")
@@ -370,8 +410,7 @@ def run_document_pipeline(
                 "anomalies": ml_result.get("anomalies", []),
             }
         except Exception as exc:
-            logger.warning("Pipeline: ML anomaly detection failed for %s: %s", document_id, exc)
-            pipeline_results["ml_anomalies"] = {"error": str(exc)}
+            raise RuntimeError("Machine-learning anomaly detection failed.") from exc
 
         # ── 8. Tax rule validation ────────────────────────────────────────────
         _set_status(db, document_id, "TAX_VALIDATION")
@@ -392,8 +431,7 @@ def run_document_pipeline(
                 "findings": tax_result.get("findings", []),
             }
         except Exception as exc:
-            logger.warning("Pipeline: tax validation failed for %s: %s", document_id, exc)
-            pipeline_results["tax_validation"] = {"error": str(exc)}
+            raise RuntimeError("Tax validation failed.") from exc
 
         # ── 9. Reconciliation (if a partner document exists) ──────────────────
         _set_status(db, document_id, "RECONCILING")
@@ -416,7 +454,7 @@ def run_document_pipeline(
                         "owner_id": owner_id,
                         "status": "PROCESSED",
                         "_id": {"$ne": ObjectId(document_id)},
-                        "file_type": {"$in": ["CSV", "XLSX", "JSON"]},
+                        "file_type": {"$in": list(SUPPORTED_PIPELINE_FILE_TYPES)},
                     },
                     sort=[("processed_at", -1)],
                 )
@@ -440,8 +478,8 @@ def run_document_pipeline(
                         if partner_flagged
                         else partner_serialized
                     )
-                except Exception:
-                    partner_deduped = partner_serialized
+                except Exception as exc:
+                    raise RuntimeError("Partner duplicate detection failed.") from exc
 
                 if partner_deduped:
                     recon_result = reconcile_transactions(
@@ -484,8 +522,24 @@ def run_document_pipeline(
                         "triggered_by_pipeline": True,
                         "created_at": datetime.now(timezone.utc),
                     }
-                    recon_insert = db.reconciliations.insert_one(recon_record)
-                    reconciliation_id = str(recon_insert.inserted_id)
+                    existing_reconciliation = db.reconciliations.find_one(
+                        {
+                            "owner_id": owner_id,
+                            "bank_document_id": document_id,
+                            "ledger_document_id": partner_id,
+                            "triggered_by_pipeline": True,
+                        },
+                        {"_id": 1},
+                    )
+                    if existing_reconciliation:
+                        reconciliation_id = str(existing_reconciliation["_id"])
+                        db.reconciliations.update_one(
+                            {"_id": existing_reconciliation["_id"]},
+                            {"$set": recon_record},
+                        )
+                    else:
+                        recon_insert = db.reconciliations.insert_one(recon_record)
+                        reconciliation_id = str(recon_insert.inserted_id)
                     pipeline_results["paired_document_id"] = partner_id
 
                     pipeline_results["reconciliation"] = {
@@ -495,8 +549,7 @@ def run_document_pipeline(
                         "summary": recon_result.get("summary", {}),
                     }
         except Exception as exc:
-            logger.warning("Pipeline: reconciliation failed for %s: %s", document_id, exc)
-            pipeline_results["reconciliation"] = {"error": str(exc)}
+            raise RuntimeError("Reconciliation failed.") from exc
 
         # ── 10. TDS discrepancy check ─────────────────────────────────────────
         _set_status(db, document_id, "TDS_ANALYSIS")
@@ -530,8 +583,7 @@ def run_document_pipeline(
                     ),
                 }
         except Exception as exc:
-            logger.warning("Pipeline: TDS detection failed for %s: %s", document_id, exc)
-            pipeline_results["tds_discrepancies"] = {"error": str(exc)}
+            raise RuntimeError("TDS analysis failed.") from exc
 
         # ── 11. Generate findings portfolio ───────────────────────────────────
         _set_status(db, document_id, "GENERATING_FINDINGS")
@@ -557,8 +609,7 @@ def run_document_pipeline(
                 "findings": findings_portfolio.get("findings", []),
             }
         except Exception as exc:
-            logger.warning("Pipeline: finding generation failed for %s: %s", document_id, exc)
-            pipeline_results["findings"] = {"error": str(exc)}
+            raise RuntimeError("Findings generation failed.") from exc
 
         # ── 12. Risk scoring ──────────────────────────────────────────────────
         _set_status(db, document_id, "SCORING_RISK")
@@ -605,8 +656,7 @@ def run_document_pipeline(
                 "run_risk_breakdown": run_risk.get("risk_breakdown"),
             }
         except Exception as exc:
-            logger.warning("Pipeline: risk scoring failed for %s: %s", document_id, exc)
-            pipeline_results["risk_scoring"] = {"error": str(exc)}
+            raise RuntimeError("Risk scoring failed.") from exc
 
         # Aggregate headline scores matching frontend PipelineScores shape
         tax_readiness = float(
@@ -643,18 +693,8 @@ def run_document_pipeline(
         }
         pipeline_results["completed_at"] = datetime.now(timezone.utc).isoformat()
 
-        # ── 13. Persist all results and mark complete ─────────────────────────
-        _set_status(
-            db,
-            document_id,
-            "PIPELINE_COMPLETE",
-            {
-                "pipeline_results": pipeline_results,
-                "pipeline_completed_at": datetime.now(timezone.utc),
-                "reconciliation_id": reconciliation_id,
-            },
-        )
-
+        _set_status(db, document_id, "PERSISTING_RESULTS")
+        # Audit persistence is part of the run and must finish before reporting completion.
         log_audit_event(
             action="PIPELINE_COMPLETE",
             user_id=owner_id,
@@ -666,19 +706,46 @@ def run_document_pipeline(
                 "reconciliation_id": reconciliation_id,
             },
         )
+        _set_status(
+            db,
+            document_id,
+            "PIPELINE_COMPLETE",
+            {
+                "pipeline_results": pipeline_results,
+                "pipeline_completed_at": datetime.now(timezone.utc),
+                "reconciliation_id": reconciliation_id,
+            },
+        )
         logger.info("Pipeline complete for document %s", document_id)
         return {"status": "PIPELINE_COMPLETE", "results": pipeline_results}
 
     except Exception as exc:
         logger.exception("Pipeline fatal error for document %s: %s", document_id, exc)
+        failed_stage = "PROCESSING"
+        error_message = _failure_message(failed_stage)
         try:
             db = get_database()
+            document = db.documents.find_one(
+                {"_id": ObjectId(document_id)},
+                {"pipeline_stage": 1},
+            )
+            failed_stage = (document or {}).get("pipeline_stage", failed_stage)
+            error_message = _failure_message(failed_stage)
             _set_status(
                 db,
                 document_id,
                 "PIPELINE_FAILED",
-                {"pipeline_error": str(exc)},
+                {
+                    "pipeline_error": error_message,
+                    "pipeline_failed_stage": failed_stage,
+                    "status": "FAILED",
+                    "status_updated_at": datetime.now(timezone.utc),
+                },
             )
         except Exception:
-            pass
-        return {"status": "PIPELINE_FAILED", "error": str(exc)}
+            logger.exception("Could not persist failed pipeline status for %s", document_id)
+        return {
+            "status": "PIPELINE_FAILED",
+            "failed_stage": failed_stage,
+            "error": error_message,
+        }
