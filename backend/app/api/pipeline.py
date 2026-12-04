@@ -157,6 +157,30 @@ def get_pipeline_status(
     return _build_status_payload(document)
 
 
+def _normalize_pipeline_results(results: dict | None, document_id: str) -> dict | None:
+    """Ensure legacy stored pipeline_results always include a safe `scores` block."""
+    if not results:
+        return None
+    normalized = dict(results)
+    if "scores" not in normalized or not isinstance(normalized.get("scores"), dict):
+        tax_val = normalized.get("tax_validation") or {}
+        recon = normalized.get("reconciliation") or {}
+        recon_summary = recon.get("summary") or {}
+        anom = normalized.get("anomalies") or {}
+        risk = normalized.get("risk_scoring") or {}
+        normalized["scores"] = {
+            "confidence_score": recon.get("average_match_confidence_pct", 100.0),
+            "reconciliation_rate": recon_summary.get("reconciliation_rate", 0.0),
+            "tax_readiness_score": tax_val.get("tax_readiness_score", 100.0),
+            "anomaly_risk_score": min(100.0, round(float(anom.get("anomaly_rate", 0.0)) * 100.0, 1)),
+            "overall_risk_score": risk.get("run_risk_score") or risk.get("average_transaction_risk_score") or 0.0,
+            "health_grade": risk.get("run_health_grade"),
+        }
+    normalized.setdefault("document_id", document_id)
+    normalized.setdefault("job_id", f"job_{document_id}")
+    return normalized
+
+
 @router.get("/{job_id}/results", status_code=200)
 def get_pipeline_results(
     job_id: str,
@@ -167,7 +191,7 @@ def get_pipeline_results(
     document = _get_owned_document(document_id, current_user)
     payload = _build_status_payload(document)
 
-    results = document.get("pipeline_results")
+    results = _normalize_pipeline_results(document.get("pipeline_results"), document_id)
     if not results:
         raise HTTPException(
             status_code=409,
@@ -199,5 +223,5 @@ def get_document_pipeline(
         "message": payload["message"],
         "error": payload["error"],
         "updated_at": payload["updated_at"],
-        "results": document.get("pipeline_results"),
+        "results": _normalize_pipeline_results(document.get("pipeline_results"), document_id),
     }
