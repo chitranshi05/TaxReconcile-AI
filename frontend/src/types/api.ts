@@ -34,6 +34,7 @@ export interface DocumentMetadata {
   status: string
   owner_id?: string
   uploaded_at?: string
+  transaction_count?: number
   error_message?: string
   pipeline_status?: string | null
   pipeline_state?: 'QUEUED' | 'PROCESSING' | 'COMPLETED' | 'FAILED' | null

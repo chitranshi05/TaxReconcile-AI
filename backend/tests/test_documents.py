@@ -249,6 +249,35 @@ def test_excel_and_json_documents_process_through_api(client, auth_headers):
     assert json_transactions.json()["transactions"][0]["credit"] == 250
 
 
+def test_bank_csv_with_posting_date_processes_through_api(client, auth_headers):
+    content = (
+        "Posting Date,Narration,Withdrawal,Deposit,Balance,Bank Ref\n"
+        "2026-04-01,NEFT/INV-1001/ALPHA SUPPLIES,0,25000,125000,BNK001\n"
+    ).encode()
+    upload_response = upload_csv(
+        client,
+        auth_headers,
+        filename="bank_statement.csv",
+        content=content,
+    )
+    assert upload_response.status_code == 201
+    document_id = upload_response.json()["document_id"]
+
+    process_response = client.post(
+        f"/api/documents/{document_id}/process",
+        headers=auth_headers,
+    )
+
+    assert process_response.status_code == 200
+    assert process_response.json()["valid_rows"] == 1
+    transactions = client.get(
+        f"/api/documents/{document_id}/transactions",
+        headers=auth_headers,
+    ).json()["transactions"]
+    assert len(transactions) == 1
+    assert transactions[0]["credit"] == 25000
+
+
 # ── List ──────────────────────────────────────────────────────────────────────
 
 def test_list_documents_empty(client, auth_headers):

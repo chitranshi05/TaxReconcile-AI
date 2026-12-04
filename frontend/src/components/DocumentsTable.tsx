@@ -8,6 +8,7 @@ interface DocumentsTableProps {
   onProcess?: (docId: string) => Promise<void>
   onDelete?: (docId: string) => Promise<void>
   onInspect?: (docId: string) => void
+  inspectingId?: string | null
   onViewTransactions?: (docId: string) => void
 }
 
@@ -17,6 +18,7 @@ export function DocumentsTable({
   onProcess,
   onDelete,
   onInspect,
+  inspectingId,
   onViewTransactions,
 }: DocumentsTableProps) {
   const [processingId, setProcessingId] = useState<string | null>(null)
@@ -143,7 +145,8 @@ export function DocumentsTable({
                           <button
                             className="btn-icon"
                             onClick={() => onInspect(doc.id)}
-                            title="Inspect Columns & Sample Rows"
+                            disabled={inspectingId === doc.id}
+                            title={inspectingId === doc.id ? 'Inspecting document…' : 'Inspect Columns & Sample Rows'}
                           >
                             <EyeIcon size={13} />
                           </button>

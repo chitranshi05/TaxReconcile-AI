@@ -72,6 +72,16 @@ export function listDocuments(skip = 0, limit = 50): Promise<DocumentMetadata[]>
   return requestJson<DocumentMetadata[]>(`/api/documents/?skip=${skip}&limit=${limit}`)
 }
 
+export interface LedgerSummary {
+  total_documents: number
+  processed_documents: number
+  total_transactions: number
+}
+
+export function getLedgerSummary(): Promise<LedgerSummary> {
+  return requestJson<LedgerSummary>('/api/documents/summary')
+}
+
 export function getDocument(documentId: string): Promise<DocumentMetadata> {
   return requestJson<DocumentMetadata>(`/api/documents/${documentId}`)
 }

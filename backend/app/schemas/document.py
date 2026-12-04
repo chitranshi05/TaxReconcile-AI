@@ -36,6 +36,7 @@ class DocumentMetadataResponse(BaseModel):
     status: str
     owner_id: str
     uploaded_at: Optional[datetime] = None
+    transaction_count: int = 0
     pipeline_status: Optional[str] = None
     pipeline_state: Optional[str] = None
     pipeline_progress: Optional[int] = None

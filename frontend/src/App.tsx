@@ -314,7 +314,7 @@ function App() {
       case 'reconciliation':
         return <ReconciliationPage />
       case 'anomalies':
-        return <AnomaliesPage />
+        return <AnomaliesPage onNavigate={navigateToPage} />
       case 'reports':
         return <ReportsPage />
       case 'settings':

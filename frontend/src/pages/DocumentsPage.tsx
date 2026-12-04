@@ -14,6 +14,8 @@ export function DocumentsPage({ onNavigate, onSelectDocumentForTransactions }: D
   const [loading, setLoading] = useState(true)
   const [inspectData, setInspectData] = useState<any | null>(null)
   const [statusMessage, setStatusMessage] = useState<string>('')
+  const [inspectError, setInspectError] = useState('')
+  const [inspectingDocId, setInspectingDocId] = useState<string | null>(null)
 
   async function refresh() {
     setLoading(true)
@@ -52,11 +54,16 @@ export function DocumentsPage({ onNavigate, onSelectDocumentForTransactions }: D
   }
 
   async function handleInspect(docId: string) {
+    setInspectingDocId(docId)
+    setInspectError('')
+    setInspectData(null)
     try {
       const data = await inspectDocument(docId)
       setInspectData(data)
     } catch (err: any) {
-      alert(err.message || 'Inspection failed')
+      setInspectError(err.message || 'Inspection failed')
+    } finally {
+      setInspectingDocId(null)
     }
   }
 
@@ -94,6 +101,22 @@ export function DocumentsPage({ onNavigate, onSelectDocumentForTransactions }: D
         </div>
       )}
 
+      {inspectError && (
+        <div
+          role="alert"
+          style={{
+            padding: '10px 14px',
+            backgroundColor: 'var(--semantic-error-bg)',
+            border: '1px solid var(--semantic-error-border)',
+            color: 'var(--semantic-error)',
+            borderRadius: 'var(--radius-sm)',
+            fontSize: '12px',
+          }}
+        >
+          Document inspection failed: {inspectError}
+        </div>
+      )}
+
       {/* Upload Zone */}
       <UploadPanel onUploaded={() => refresh()} onNavigate={onNavigate} />
 
@@ -104,6 +127,7 @@ export function DocumentsPage({ onNavigate, onSelectDocumentForTransactions }: D
         onProcess={handleProcess}
         onDelete={handleDelete}
         onInspect={handleInspect}
+        inspectingId={inspectingDocId}
         onViewTransactions={handleViewTransactions}
       />
 

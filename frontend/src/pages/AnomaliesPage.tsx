@@ -21,11 +21,18 @@ import {
 import { ExplainModal } from '../components/ExplainModal'
 import { TdsDiscrepancyPanel } from '../components/TdsDiscrepancyPanel'
 
-export function AnomaliesPage() {
+interface AnomaliesPageProps {
+  onNavigate: (page: string) => void
+}
+
+export function AnomaliesPage({ onNavigate }: AnomaliesPageProps) {
   const [documents, setDocuments] = useState<DocumentMetadata[]>([])
   const [selectedDocId, setSelectedDocId] = useState<string>('')
+  const [documentsLoaded, setDocumentsLoaded] = useState(false)
+  const [loadingDocuments, setLoadingDocuments] = useState(false)
   const [loading, setLoading] = useState(false)
   const [validatingTax, setValidatingTax] = useState(false)
+  const [taxError, setTaxError] = useState('')
   const [anomalyResult, setAnomalyResult] = useState<any | null>(null)
   const [mlResult, setMlResult] = useState<IsolationForestResponse | null>(null)
   const [taxResult, setTaxResult] = useState<TaxComplianceResult | null>(null)
@@ -64,16 +71,31 @@ export function AnomaliesPage() {
     ...(deduction80ccd1b > 0 ? { '80ccd_1b': deduction80ccd1b } : {}),
   }
 
+  async function loadProcessedDocuments() {
+    setLoadingDocuments(true)
+    setTaxError('')
+    try {
+      const allDocuments = await listDocuments(0, 100)
+      const processedDocuments = allDocuments.filter((document) => document.status === 'PROCESSED')
+      setDocuments(processedDocuments)
+      if (!processedDocuments.some((document) => document.id === selectedDocId)) {
+        setTaxResult(null)
+      }
+      setSelectedDocId((current) =>
+        processedDocuments.some((document) => document.id === current)
+          ? current
+          : processedDocuments[0]?.id || '',
+      )
+    } catch (err: unknown) {
+      setTaxError(err instanceof Error ? err.message : 'Unable to load processed documents.')
+    } finally {
+      setDocumentsLoaded(true)
+      setLoadingDocuments(false)
+    }
+  }
+
   useEffect(() => {
-    listDocuments()
-      .then((docs) => {
-        const proc = docs.filter((d) => d.status === 'PROCESSED')
-        setDocuments(proc)
-        if (proc.length > 0 && proc[0]) {
-          setSelectedDocId((prev) => prev || proc[0]!.id)
-        }
-      })
-      .catch(() => {})
+    void loadProcessedDocuments()
   }, [])
 
   useEffect(() => {
@@ -95,7 +117,12 @@ export function AnomaliesPage() {
     ])
       .then(async ([anom, tax, txs, findings, missing]) => {
         if (anom.status === 'fulfilled') setAnomalyResult(anom.value)
-        if (tax.status === 'fulfilled') setTaxResult(tax.value)
+        if (tax.status === 'fulfilled') {
+          setTaxResult(tax.value)
+          setTaxError('')
+        } else {
+          setTaxError(tax.reason instanceof Error ? tax.reason.message : 'Tax audit could not reach the backend.')
+        }
         if (findings.status === 'fulfilled') setFindingsResult(findings.value)
         if (missing.status === 'fulfilled') setMissingIncomeResult(missing.value)
 
@@ -119,6 +146,7 @@ export function AnomaliesPage() {
     e.preventDefault()
     if (!selectedDocId) return
     setValidatingTax(true)
+    setTaxError('')
     try {
       const res = await validateDocumentTaxCompliance(
         selectedDocId,
@@ -129,7 +157,7 @@ export function AnomaliesPage() {
       )
       setTaxResult(res)
     } catch (err: unknown) {
-      alert(err instanceof Error ? err.message : 'Tax validation failed.')
+      setTaxError(err instanceof Error ? err.message : 'Tax validation failed.')
     } finally {
       setValidatingTax(false)
     }
@@ -182,9 +210,14 @@ export function AnomaliesPage() {
             <select
               className="form-select"
               value={selectedDocId}
-              onChange={(e) => setSelectedDocId(e.target.value)}
+              onChange={(e) => {
+                setSelectedDocId(e.target.value)
+                setTaxResult(null)
+                setTaxError('')
+              }}
               style={{ minWidth: '240px' }}
             >
+              {documents.length === 0 && <option value="">No processed documents available</option>}
               {documents.map((d) => (
                 <option key={d.id} value={d.id}>
                   {d.filename}
@@ -192,6 +225,15 @@ export function AnomaliesPage() {
               ))}
             </select>
           </div>
+
+          <button
+            type="button"
+            className="btn btn-secondary btn-sm"
+            onClick={loadProcessedDocuments}
+            disabled={loadingDocuments}
+          >
+            {loadingDocuments ? 'Refreshing…' : 'Refresh Documents'}
+          </button>
 
           <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
             <label className="form-label" style={{ marginBottom: 0 }}>
@@ -210,6 +252,41 @@ export function AnomaliesPage() {
         </div>
       </div>
 
+      {documentsLoaded && documents.length === 0 && !taxError && (
+        <div
+          role="status"
+          className="paper-panel"
+          style={{ display: 'flex', flexWrap: 'wrap', gap: '12px', alignItems: 'center' }}
+        >
+          <span>
+            No processed documents are available for the audit. Upload and process a document first; failed documents can be retried from Documents.
+          </span>
+          <button
+            type="button"
+            className="btn btn-secondary btn-sm"
+            onClick={() => onNavigate('documents')}
+          >
+            Open Documents
+          </button>
+        </div>
+      )}
+
+      {taxError && (
+        <div
+          role="alert"
+          style={{
+            padding: '10px 14px',
+            backgroundColor: 'var(--semantic-error-bg)',
+            border: '1px solid var(--semantic-error-border)',
+            color: 'var(--semantic-error)',
+            borderRadius: 'var(--radius-sm)',
+            fontSize: '12px',
+          }}
+        >
+          Tax audit error: {taxError}
+        </div>
+      )}
+
       {/* Declared Income & Chapter VI-A Deductions Inputs */}
       <form className="paper-panel" onSubmit={handleRunTaxValidation}>
         <div className="panel-header">
@@ -220,7 +297,11 @@ export function AnomaliesPage() {
             </span>
           </div>
           <button type="submit" className="btn btn-primary btn-sm" disabled={validatingTax || !selectedDocId}>
-            {validatingTax ? 'Validating…' : 'Run Tax Compliance Audit'}
+            {validatingTax
+              ? 'Validating…'
+              : selectedDocId
+                ? 'Run Tax Compliance Audit'
+                : 'Process a document first'}
           </button>
         </div>
 

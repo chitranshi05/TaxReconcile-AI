@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react'
 import type { DocumentMetadata } from '../types/api'
-import { listDocuments } from '../services/documents'
+import { getLedgerSummary, listDocuments, type LedgerSummary } from '../services/documents'
 import { listReconciliations, type ReconciliationRun } from '../services/reconciliation'
 import { StatCards } from '../components/StatCards'
 import { UploadPanel } from '../components/UploadPanel'
@@ -17,24 +17,47 @@ interface DashboardPageProps {
 
 export function DashboardPage({ onNavigate, onUpload, onSelectDocumentForTransactions }: DashboardPageProps) {
   const [documents, setDocuments] = useState<DocumentMetadata[]>([])
+  const [ledgerSummary, setLedgerSummary] = useState<LedgerSummary | null>(null)
   const [reconciliations, setReconciliations] = useState<ReconciliationRun[]>([])
   const [pipelineTarget, setPipelineTarget] = useState<{ id: string; filename: string } | null>(null)
   const [loading, setLoading] = useState(true)
+  const [refreshError, setRefreshError] = useState('')
+  const [lastRefreshedAt, setLastRefreshedAt] = useState<string | null>(null)
 
-  function load() {
+  async function load() {
     setLoading(true)
-    Promise.allSettled([listDocuments(), listReconciliations()])
-      .then(([docsRes, recRes]) => {
-        if (docsRes.status === 'fulfilled') {
-          setDocuments(docsRes.value)
-          setPipelineTarget((current) => current || (() => {
-            const active = docsRes.value.find((doc) => doc.pipeline_state)
-            return active ? { id: active.id, filename: active.filename } : null
-          })())
-        }
-        if (recRes.status === 'fulfilled') setReconciliations(recRes.value.reconciliations || [])
-      })
-      .finally(() => setLoading(false))
+    setRefreshError('')
+    const [docsRes, recRes, summaryRes] = await Promise.allSettled([
+      listDocuments(),
+      listReconciliations(),
+      getLedgerSummary(),
+    ])
+    const errors: string[] = []
+    if (docsRes.status === 'fulfilled') {
+      setDocuments(docsRes.value)
+      setPipelineTarget((current) => current || (() => {
+        const active = docsRes.value.find((doc) => doc.pipeline_state)
+        return active ? { id: active.id, filename: active.filename } : null
+      })())
+    } else {
+      errors.push(docsRes.reason instanceof Error ? docsRes.reason.message : 'Unable to load documents.')
+    }
+    if (recRes.status === 'fulfilled') {
+      setReconciliations(recRes.value.reconciliations || [])
+    } else {
+      errors.push(recRes.reason instanceof Error ? recRes.reason.message : 'Unable to load reconciliations.')
+    }
+    if (summaryRes.status === 'fulfilled') {
+      setLedgerSummary(summaryRes.value)
+    } else {
+      errors.push(summaryRes.reason instanceof Error ? summaryRes.reason.message : 'Unable to load ledger summary.')
+    }
+    if (errors.length > 0) {
+      setRefreshError(errors.join(' '))
+    } else {
+      setLastRefreshedAt(new Date().toLocaleTimeString())
+    }
+    setLoading(false)
   }
 
   useEffect(() => {
@@ -42,9 +65,9 @@ export function DashboardPage({ onNavigate, onUpload, onSelectDocumentForTransac
   }, [])
 
   const latestRecon = reconciliations[0]?.summary
-  const totalTxFromRecon = latestRecon
-    ? (latestRecon.total_bank_transactions || 0) + (latestRecon.total_ledger_transactions || 0)
-    : documents.filter((d) => d.status === 'PROCESSED').length
+  const totalTransactionsFromDocuments = documents
+    .filter((document) => document.status === 'PROCESSED')
+    .reduce((total, document) => total + (document.transaction_count || 0), 0)
   const matchedCount = latestRecon?.matched_count ?? 0
   const discrepancyCount = latestRecon
     ? (latestRecon.bank_only_count || 0) +
@@ -62,16 +85,35 @@ export function DashboardPage({ onNavigate, onUpload, onSelectDocumentForTransac
           <p>Continuous transaction reconciliation, anomaly surveillance, and statutory tax governance.</p>
         </div>
         <div className="ledger-header-actions">
-          <button className="btn btn-secondary btn-sm" onClick={load}>
-            Refresh Ledger Data
+          {lastRefreshedAt && (
+            <span className="mono-cell">Updated {lastRefreshedAt}</span>
+          )}
+          <button className="btn btn-secondary btn-sm" onClick={load} disabled={loading}>
+            {loading ? 'Refreshing…' : 'Refresh Ledger Data'}
           </button>
         </div>
       </div>
 
+      {refreshError && (
+        <div
+          role="alert"
+          style={{
+            padding: '10px 14px',
+            backgroundColor: 'var(--semantic-error-bg)',
+            border: '1px solid var(--semantic-error-border)',
+            color: 'var(--semantic-error)',
+            borderRadius: 'var(--radius-sm)',
+            fontSize: '12px',
+          }}
+        >
+          Ledger data could not be fully refreshed: {refreshError}
+        </div>
+      )}
+
       {/* Row 1 – KPI cards driven by real backend records */}
       <StatCards
-        totalDocuments={documents.length}
-        totalTransactions={totalTxFromRecon}
+        totalDocuments={ledgerSummary?.total_documents ?? documents.length}
+        totalTransactions={ledgerSummary?.total_transactions ?? totalTransactionsFromDocuments}
         matchedCount={matchedCount}
         discrepancyCount={discrepancyCount}
         reconciliationRate={reconRate}

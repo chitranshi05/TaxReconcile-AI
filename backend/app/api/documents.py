@@ -367,6 +367,27 @@ def list_documents(
     return [_serialize_document(doc) for doc in cursor]
 
 
+@router.get("/summary")
+def get_ledger_summary(
+    current_user: dict = Depends(get_current_user),
+):
+    """Return authoritative document and stored-transaction counts for the caller."""
+    db = get_database()
+    document_query: dict = {}
+    transaction_query: dict = {}
+    if current_user.get("role") != "ADMIN":
+        owner_id = str(current_user["_id"])
+        document_query["owner_id"] = owner_id
+        transaction_query["owner_id"] = owner_id
+
+    processed_query = {**document_query, "status": "PROCESSED"}
+    return {
+        "total_documents": db.documents.count_documents(document_query),
+        "processed_documents": db.documents.count_documents(processed_query),
+        "total_transactions": db.transactions.count_documents(transaction_query),
+    }
+
+
 # ── Get one ───────────────────────────────────────────────────────────────────
 
 @router.get("/{document_id}", response_model=DocumentMetadataResponse)
@@ -921,6 +942,7 @@ def _serialize_document(doc: dict) -> dict:
         "uploaded_at": doc.get("uploaded_at", "").isoformat()
         if doc.get("uploaded_at")
         else None,
+        "transaction_count": doc.get("transaction_count", 0),
         "pipeline_status": doc.get("pipeline_status"),
         "pipeline_progress": doc.get("pipeline_progress"),
         "reconciliation_id": doc.get("reconciliation_id"),

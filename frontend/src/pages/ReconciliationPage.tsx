@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import type { DocumentMetadata } from '../types/api'
 import { listDocuments } from '../services/documents'
 import {
@@ -35,6 +35,8 @@ export function ReconciliationPage() {
   const [historicalRuns, setHistoricalRuns] = useState<ReconciliationRun[]>([])
   const [activeTab, setActiveTab] = useState<'MATCHES' | 'BANK_ONLY' | 'LEDGER_ONLY'>('MATCHES')
   const [downloadingFormat, setDownloadingFormat] = useState<string | null>(null)
+  const [inspectingRunId, setInspectingRunId] = useState<string | null>(null)
+  const resultRef = useRef<HTMLDivElement>(null)
 
   // Explainability modal state
   const [explainOpen, setExplainOpen] = useState(false)
@@ -69,6 +71,12 @@ export function ReconciliationPage() {
     loadData()
   }, [])
 
+  useEffect(() => {
+    if (activeResult) {
+      resultRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+    }
+  }, [activeResult])
+
   async function enrichReconciliationInsights(recData: any) {
     try {
       const [riskRes, findRes] = await Promise.allSettled([
@@ -100,6 +108,7 @@ export function ReconciliationPage() {
     setIsRunning(true)
     setRunRisk(null)
     setReconFindings(null)
+    setActiveTab('MATCHES')
     try {
       const res = await runReconciliation(bankDocId, ledgerDocId)
       setActiveResult(res)
@@ -113,6 +122,11 @@ export function ReconciliationPage() {
   }
 
   async function handleLoadRun(recId: string) {
+    setInspectingRunId(recId)
+    setActiveResult(null)
+    setActiveTab('MATCHES')
+    setRunRisk(null)
+    setReconFindings(null)
     try {
       const rec = await getReconciliation(recId)
       setActiveResult(rec)
@@ -121,6 +135,8 @@ export function ReconciliationPage() {
       await enrichReconciliationInsights(rec)
     } catch (err: any) {
       alert(err.message || 'Failed to load reconciliation.')
+    } finally {
+      setInspectingRunId(null)
     }
   }
 
@@ -238,7 +254,7 @@ export function ReconciliationPage() {
 
       {/* Summary KPI grid if result is present */}
       {summary && (
-        <>
+        <div ref={resultRef} tabIndex={-1}>
           <div className="kpi-grid">
             <div className="kpi-item">
               <span className="kpi-label">Reconciliation Rate</span>
@@ -567,7 +583,7 @@ export function ReconciliationPage() {
               </table>
             </div>
           </div>
-        </>
+        </div>
       )}
 
       {/* Historical Reconciliation Runs */}
@@ -616,8 +632,9 @@ export function ReconciliationPage() {
                         <button
                           className="btn btn-secondary btn-sm"
                           onClick={() => handleLoadRun(run.reconciliation_id)}
+                          disabled={inspectingRunId === run.reconciliation_id}
                         >
-                          Inspect
+                          {inspectingRunId === run.reconciliation_id ? 'Loading…' : 'Inspect'}
                         </button>
                         <button
                           className="btn btn-secondary btn-sm"

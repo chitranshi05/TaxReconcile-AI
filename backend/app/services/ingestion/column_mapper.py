@@ -2,6 +2,7 @@ COLUMN_ALIASES = {
     "date": [
         "date",
         "transaction date",
+        "posting date",
         "txn date",
         "transaction_date",
         "txn_date",

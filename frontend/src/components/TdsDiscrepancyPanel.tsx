@@ -145,6 +145,9 @@ export function TdsDiscrepancyPanel({ financialYear, declaredIncome }: TdsDiscre
           <span className="panel-subtitle">
             Rate checks, quarter-wise 26AS vs books matching, late deposit (Sec 201(1A)), 15G/15H &amp; unclaimed TDS
           </span>
+          <span className="panel-subtitle">
+            Passes 2 and 4 need books TDS and exemption-certificate inputs; load the sample data to exercise all six passes.
+          </span>
         </div>
 
         <div style={{ display: 'flex', gap: '8px' }}>
