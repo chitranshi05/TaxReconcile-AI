@@ -449,15 +449,28 @@ def run_document_pipeline(
                 )
 
             if not partner_doc:
-                partner_doc = db.documents.find_one(
-                    {
-                        "owner_id": owner_id,
-                        "status": "PROCESSED",
-                        "_id": {"$ne": ObjectId(document_id)},
-                        "file_type": {"$in": list(SUPPORTED_PIPELINE_FILE_TYPES)},
-                    },
-                    sort=[("processed_at", -1)],
+                current_doc_type = str(document.get("document_type", "OTHER")).upper()
+                preferred_partner_type = (
+                    "LEDGER"
+                    if current_doc_type == "BANK_STATEMENT"
+                    else ("BANK_STATEMENT" if current_doc_type == "LEDGER" else None)
                 )
+                base_partner_query = {
+                    "owner_id": owner_id,
+                    "status": "PROCESSED",
+                    "_id": {"$ne": ObjectId(document_id)},
+                    "file_type": {"$in": list(SUPPORTED_PIPELINE_FILE_TYPES)},
+                }
+                if preferred_partner_type:
+                    partner_doc = db.documents.find_one(
+                        {**base_partner_query, "document_type": preferred_partner_type},
+                        sort=[("processed_at", -1)],
+                    )
+                if not partner_doc:
+                    partner_doc = db.documents.find_one(
+                        base_partner_query,
+                        sort=[("processed_at", -1)],
+                    )
 
             if partner_doc:
                 partner_id = str(partner_doc["_id"])
@@ -482,9 +495,29 @@ def run_document_pipeline(
                     raise RuntimeError("Partner duplicate detection failed.") from exc
 
                 if partner_deduped:
+                    # Orient bank vs ledger cleanly based on tagged document_type
+                    doc_role = str(document.get("document_type", "OTHER")).upper()
+                    partner_role = str(partner_doc.get("document_type", "OTHER")).upper()
+                    swap_roles = doc_role == "LEDGER" and partner_role == "BANK_STATEMENT"
+
+                    bank_side_id = partner_id if swap_roles else document_id
+                    ledger_side_id = document_id if swap_roles else partner_id
+                    bank_side_name = (
+                        partner_doc.get("original_filename", partner_doc.get("filename"))
+                        if swap_roles
+                        else document.get("original_filename", document.get("filename"))
+                    )
+                    ledger_side_name = (
+                        document.get("original_filename", document.get("filename"))
+                        if swap_roles
+                        else partner_doc.get("original_filename", partner_doc.get("filename"))
+                    )
+                    bank_side_txs = partner_deduped if swap_roles else deduplicated_transactions
+                    ledger_side_txs = deduplicated_transactions if swap_roles else partner_deduped
+
                     recon_result = reconcile_transactions(
-                        bank_transactions=deduplicated_transactions,
-                        ledger_transactions=partner_deduped,
+                        bank_transactions=bank_side_txs,
+                        ledger_transactions=ledger_side_txs,
                     )
                     serialized_matches = _serialize_reconciliation_items(recon_result.get("matches", []))
                     serialized_bank_only = _serialize_tx_dates(recon_result.get("bank_only", []))
@@ -507,10 +540,10 @@ def run_document_pipeline(
 
                     recon_record = {
                         "owner_id": owner_id,
-                        "bank_document_id": document_id,
-                        "ledger_document_id": partner_id,
-                        "bank_filename": document.get("original_filename", document.get("filename")),
-                        "ledger_filename": partner_doc.get("original_filename", partner_doc.get("filename")),
+                        "bank_document_id": bank_side_id,
+                        "ledger_document_id": ledger_side_id,
+                        "bank_filename": bank_side_name,
+                        "ledger_filename": ledger_side_name,
                         "date_tolerance_days": 1,
                         "amount_tolerance": 0.0,
                         "fuzzy_threshold": 75,
@@ -525,8 +558,8 @@ def run_document_pipeline(
                     existing_reconciliation = db.reconciliations.find_one(
                         {
                             "owner_id": owner_id,
-                            "bank_document_id": document_id,
-                            "ledger_document_id": partner_id,
+                            "bank_document_id": bank_side_id,
+                            "ledger_document_id": ledger_side_id,
                             "triggered_by_pipeline": True,
                         },
                         {"_id": 1},

@@ -219,3 +219,32 @@ def test_sample_statement_preview_then_explicit_pipeline_processing(client, auth
     assert processed.json()["stage"] == "PIPELINE_COMPLETE"
     assert processed.json()["results"]["extraction"]["valid_rows"] == 2
     assert processed.json()["results"]["normalized_transactions"] == 2
+
+
+def test_upload_document_type_tagging_orients_reconciliation_roles(client, auth_headers):
+    bank_up = client.post(
+        "/api/documents/upload?document_type=BANK_STATEMENT&auto_process=true",
+        files={"file": ("hdfc_bank.csv", io.BytesIO(_make_bank_csv()), "text/csv")},
+        headers=auth_headers,
+    )
+    assert bank_up.status_code == 201, bank_up.json()
+    assert bank_up.json()["document_type"] == "BANK_STATEMENT"
+    bank_id = bank_up.json()["document_id"]
+
+    ledger_up = client.post(
+        "/api/documents/upload?document_type=LEDGER&auto_process=true",
+        files={"file": ("sales_ledger.csv", io.BytesIO(_make_ledger_csv()), "text/csv")},
+        headers=auth_headers,
+    )
+    assert ledger_up.status_code == 201, ledger_up.json()
+    assert ledger_up.json()["document_type"] == "LEDGER"
+    ledger_id = ledger_up.json()["document_id"]
+
+    recon_id = client.get(f"/api/documents/{ledger_id}/status", headers=auth_headers).json()["reconciliation_id"]
+    assert recon_id
+
+    recon_detail = client.get(f"/api/reconciliation/{recon_id}", headers=auth_headers)
+    assert recon_detail.status_code == 200
+    assert recon_detail.json()["bank_document_id"] == bank_id
+    assert recon_detail.json()["ledger_document_id"] == ledger_id
+

@@ -19,11 +19,13 @@ import {
   type TransactionRiskScore,
 } from '../services/analysis'
 import { ExplainModal } from '../components/ExplainModal'
+import { TdsDiscrepancyPanel } from '../components/TdsDiscrepancyPanel'
 
 export function AnomaliesPage() {
   const [documents, setDocuments] = useState<DocumentMetadata[]>([])
   const [selectedDocId, setSelectedDocId] = useState<string>('')
   const [loading, setLoading] = useState(false)
+  const [validatingTax, setValidatingTax] = useState(false)
   const [anomalyResult, setAnomalyResult] = useState<any | null>(null)
   const [mlResult, setMlResult] = useState<IsolationForestResponse | null>(null)
   const [taxResult, setTaxResult] = useState<TaxComplianceResult | null>(null)
@@ -34,12 +36,33 @@ export function AnomaliesPage() {
   } | null>(null)
   const [financialYear, setFinancialYear] = useState<string>('2025-26')
 
+  // Editable ITR Declared Income & Chapter VI-A Deductions
+  const [salaryIncome, setSalaryIncome] = useState<number>(500000)
+  const [businessIncome, setBusinessIncome] = useState<number>(0)
+  const [otherIncome, setOtherIncome] = useState<number>(0)
+  const [deduction80c, setDeduction80c] = useState<number>(150000)
+  const [deduction80d, setDeduction80d] = useState<number>(25000)
+  const [deduction80ccd1b, setDeduction80ccd1b] = useState<number>(0)
+  const [isSeniorCitizen, setIsSeniorCitizen] = useState<boolean>(false)
+
   // Explainability modal state
   const [explainOpen, setExplainOpen] = useState(false)
   const [explainLoading, setExplainLoading] = useState(false)
   const [explainError, setExplainError] = useState('')
   const [txExplanation, setTxExplanation] = useState<TransactionExplanation | null>(null)
   const [txRisk, setTxRisk] = useState<TransactionRiskScore | null>(null)
+
+  const declaredIncomePayload: Record<string, number> = {
+    salary: salaryIncome || 0,
+    ...(businessIncome > 0 ? { business: businessIncome } : {}),
+    ...(otherIncome > 0 ? { other: otherIncome } : {}),
+  }
+
+  const claimedDeductionsPayload: Record<string, number> = {
+    '80c': deduction80c || 0,
+    ...(deduction80d > 0 ? { '80d': deduction80d } : {}),
+    ...(deduction80ccd1b > 0 ? { '80ccd_1b': deduction80ccd1b } : {}),
+  }
 
   useEffect(() => {
     listDocuments()
@@ -59,7 +82,13 @@ export function AnomaliesPage() {
 
     Promise.allSettled([
       getDocumentAnomalies(selectedDocId),
-      validateDocumentTaxCompliance(selectedDocId, financialYear, { salary: 500000 }, { '80c': 150000 }),
+      validateDocumentTaxCompliance(
+        selectedDocId,
+        financialYear,
+        declaredIncomePayload,
+        claimedDeductionsPayload,
+        isSeniorCitizen,
+      ),
       getDocumentTransactions(selectedDocId),
       getDocumentFindings(selectedDocId),
       getDocumentMissingIncome(selectedDocId),
@@ -85,6 +114,26 @@ export function AnomaliesPage() {
       })
       .finally(() => setLoading(false))
   }, [selectedDocId, financialYear])
+
+  async function handleRunTaxValidation(e: React.FormEvent) {
+    e.preventDefault()
+    if (!selectedDocId) return
+    setValidatingTax(true)
+    try {
+      const res = await validateDocumentTaxCompliance(
+        selectedDocId,
+        financialYear,
+        declaredIncomePayload,
+        claimedDeductionsPayload,
+        isSeniorCitizen,
+      )
+      setTaxResult(res)
+    } catch (err: unknown) {
+      alert(err instanceof Error ? err.message : 'Tax validation failed.')
+    } finally {
+      setValidatingTax(false)
+    }
+  }
 
   async function handleExplainAnomaly(tx: Record<string, unknown>, extraFlags?: Record<string, unknown>) {
     setExplainOpen(true)
@@ -160,6 +209,93 @@ export function AnomaliesPage() {
           </div>
         </div>
       </div>
+
+      {/* Declared Income & Chapter VI-A Deductions Inputs */}
+      <form className="paper-panel" onSubmit={handleRunTaxValidation}>
+        <div className="panel-header">
+          <div className="panel-title-group">
+            <h2 className="panel-title">Declared Income &amp; Chapter VI-A Deductions</h2>
+            <span className="panel-subtitle">
+              Customize ITR declared figures to validate against bank inflows, Section 80C/80D caps &amp; 80CCD(1B)
+            </span>
+          </div>
+          <button type="submit" className="btn btn-primary btn-sm" disabled={validatingTax || !selectedDocId}>
+            {validatingTax ? 'Validating…' : 'Run Tax Compliance Audit'}
+          </button>
+        </div>
+
+        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(170px, 1fr))', gap: '12px' }}>
+          <div className="form-group" style={{ marginBottom: 0 }}>
+            <label className="form-label">Salary Income (₹)</label>
+            <input
+              type="number"
+              className="form-input"
+              min={0}
+              value={salaryIncome}
+              onChange={(e) => setSalaryIncome(Number(e.target.value))}
+            />
+          </div>
+          <div className="form-group" style={{ marginBottom: 0 }}>
+            <label className="form-label">Business Income (₹)</label>
+            <input
+              type="number"
+              className="form-input"
+              min={0}
+              value={businessIncome}
+              onChange={(e) => setBusinessIncome(Number(e.target.value))}
+            />
+          </div>
+          <div className="form-group" style={{ marginBottom: 0 }}>
+            <label className="form-label">Other Income (₹)</label>
+            <input
+              type="number"
+              className="form-input"
+              min={0}
+              value={otherIncome}
+              onChange={(e) => setOtherIncome(Number(e.target.value))}
+            />
+          </div>
+          <div className="form-group" style={{ marginBottom: 0 }}>
+            <label className="form-label">Section 80C Claim (₹)</label>
+            <input
+              type="number"
+              className="form-input"
+              min={0}
+              value={deduction80c}
+              onChange={(e) => setDeduction80c(Number(e.target.value))}
+            />
+          </div>
+          <div className="form-group" style={{ marginBottom: 0 }}>
+            <label className="form-label">Section 80D Claim (₹)</label>
+            <input
+              type="number"
+              className="form-input"
+              min={0}
+              value={deduction80d}
+              onChange={(e) => setDeduction80d(Number(e.target.value))}
+            />
+          </div>
+          <div className="form-group" style={{ marginBottom: 0 }}>
+            <label className="form-label">Section 80CCD(1B) (₹)</label>
+            <input
+              type="number"
+              className="form-input"
+              min={0}
+              value={deduction80ccd1b}
+              onChange={(e) => setDeduction80ccd1b(Number(e.target.value))}
+            />
+          </div>
+        </div>
+
+        <label style={{ display: 'inline-flex', alignItems: 'center', gap: '8px', marginTop: '12px', fontSize: '12.5px', cursor: 'pointer' }}>
+          <input
+            type="checkbox"
+            checked={isSeniorCitizen}
+            onChange={(e) => setIsSeniorCitizen(e.target.checked)}
+          />
+          Senior Citizen (applies ₹50,000 cap under Sec 80D &amp; 80TTB)
+        </label>
+      </form>
 
       {/* Compliance & Anomaly Overview Grid */}
       <div className="kpi-grid">
@@ -486,6 +622,12 @@ export function AnomaliesPage() {
           </table>
         </div>
       </div>
+
+      {/* Form 26AS & 6-Pass TDS Discrepancy Analysis */}
+      <TdsDiscrepancyPanel
+        financialYear={financialYear}
+        declaredIncome={declaredIncomePayload}
+      />
 
       <ExplainModal
         isOpen={explainOpen}

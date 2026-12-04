@@ -11,6 +11,7 @@ export interface HealthResponse {
 }
 
 export type SupportedUploadFileType = (typeof SUPPORTED_UPLOAD_FORMATS)[number]['label']
+export type SupportedDocumentType = 'BANK_STATEMENT' | 'LEDGER' | 'FORM_26AS' | 'OTHER'
 
 export interface DocumentUploadResponse {
   message: string
@@ -18,6 +19,7 @@ export interface DocumentUploadResponse {
   job_id?: string
   filename: string
   file_type: SupportedUploadFileType
+  document_type?: string
   status: string
   pipeline_status?: string
 }

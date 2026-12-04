@@ -4,6 +4,7 @@ import { SUPPORTED_UPLOAD_LABELS } from './constants/fileFormats'
 
 import { Sidebar } from './components/Sidebar'
 import { TopBar } from './components/TopBar'
+import { AdminUsersPanel } from './components/AdminUsersPanel'
 
 import { AuthPage, type AuthMode } from './pages/AuthPage'
 import { DashboardPage } from './pages/DashboardPage'
@@ -318,37 +319,33 @@ function App() {
         return <ReportsPage />
       case 'settings':
         return (
-          <div className="paper-panel">
-            <div className="panel-header">
-              <div className="panel-title-group">
-                <h2 className="panel-title">Institutional Ledger Settings</h2>
-                <span className="panel-subtitle">Current session &amp; connected architecture</span>
-              </div>
-            </div>
-
-            <div style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
-              <div style={{ padding: '14px', backgroundColor: 'var(--bg-subtle)', borderRadius: 'var(--radius-sm)' }}>
-                <div className="kpi-label">Active Operator</div>
-                <div style={{ fontSize: '14px', fontWeight: 600 }}>{user?.name}</div>
-                <div className="mono-cell" style={{ fontSize: '12px' }}>
-                  {user ? `${user.email} (${user.role})` : ''}
+          <>
+            <div className="paper-panel">
+              <div className="panel-header">
+                <div className="panel-title-group">
+                  <h2 className="panel-title">Institutional Ledger Settings</h2>
+                  <span className="panel-subtitle">Current session &amp; connected architecture</span>
                 </div>
               </div>
 
-              <div style={{ padding: '14px', backgroundColor: 'var(--bg-subtle)', borderRadius: 'var(--radius-sm)' }}>
-                <div className="kpi-label">Daemon Endpoints</div>
-                <div style={{ fontSize: '13px' }}>Backend: <code>http://localhost:8000</code></div>
-                <div style={{ fontSize: '13px' }}>Database: <code>mongodb://localhost:27017</code> (Database: <code>tax_reconcile_ai</code>)</div>
-                <div style={{ fontSize: '13px' }}>Statutory Rules: <code>Income Tax Act (India) — FY 2023-24, 2024-25, 2025-26</code></div>
-              </div>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
+                <div style={{ padding: '14px', backgroundColor: 'var(--bg-subtle)', borderRadius: 'var(--radius-sm)' }}>
+                  <div className="kpi-label">Active Operator</div>
+                  <div style={{ fontSize: '14px', fontWeight: 600 }}>{user?.name}</div>
+                  <div className="mono-cell" style={{ fontSize: '12px' }}>
+                    {user ? `${user.email} (${user.role})` : ''}
+                  </div>
+                </div>
 
-              <div style={{ display: 'flex', gap: '12px', flexWrap: 'wrap' }}>
-                <button type="button" className="btn btn-primary" onClick={handleLogout}>
-                  Logout / Switch Account
-                </button>
+                <div style={{ display: 'flex', gap: '12px', flexWrap: 'wrap' }}>
+                  <button type="button" className="btn btn-primary" onClick={handleLogout}>
+                    Logout / Switch Account
+                  </button>
+                </div>
               </div>
             </div>
-          </div>
+            {user?.role === 'ADMIN' && <AdminUsersPanel currentUserId={user.id} />}
+          </>
         )
       default:
         return null

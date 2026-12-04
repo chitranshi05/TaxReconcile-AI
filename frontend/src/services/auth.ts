@@ -7,6 +7,11 @@ export interface AuthUser {
   role: string
 }
 
+export interface ManagedUser extends AuthUser {
+  is_active: boolean
+  created_at?: string | null
+}
+
 interface SignUpApiResponse extends AuthUser {
   access_token?: string
   token_type?: string
@@ -61,4 +66,16 @@ export async function logoutUser(): Promise<void> {
   } finally {
     clearStoredToken()
   }
+}
+
+export function listManagedUsers(): Promise<ManagedUser[]> {
+  return requestJson<ManagedUser[]>('/api/auth/users')
+}
+
+export function updateUserActivation(userId: string, isActive: boolean): Promise<ManagedUser> {
+  return requestJson<ManagedUser>(`/api/auth/users/${userId}/activation`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ is_active: isActive }),
+  })
 }

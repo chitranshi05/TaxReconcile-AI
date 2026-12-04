@@ -103,6 +103,7 @@ UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
 STAGED_UPLOAD_TTL = timedelta(hours=24)
 
 ALLOWED_FILE_TYPES = SUPPORTED_FILE_TYPES
+ALLOWED_DOCUMENT_TYPES = {"BANK_STATEMENT", "LEDGER", "FORM_26AS", "OTHER"}
 
 
 def _get_owned_document(document_id: str, current_user: dict) -> dict:
@@ -179,6 +180,10 @@ def cleanup_expired_staged_documents(now: datetime | None = None) -> int:
 async def upload_document(
     background_tasks: BackgroundTasks,
     file: UploadFile = File(...),
+    document_type: str = Query(
+        default="OTHER",
+        description="Document category: BANK_STATEMENT, LEDGER, FORM_26AS, or OTHER.",
+    ),
     stage_for_review: bool = Query(
         default=False,
         description="Keep the upload staged for preview before processing.",
@@ -190,6 +195,12 @@ async def upload_document(
     current_user: dict = Depends(get_current_user),
 ):
     """Upload a financial document and optionally queue automated pipeline processing."""
+    normalized_doc_type = document_type.strip().upper() or "OTHER"
+    if normalized_doc_type not in ALLOWED_DOCUMENT_TYPES:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Unsupported document_type: {document_type}. Allowed: {', '.join(sorted(ALLOWED_DOCUMENT_TYPES))}",
+        )
     if stage_for_review and auto_process:
         raise HTTPException(
             status_code=400,
@@ -242,7 +253,7 @@ async def upload_document(
             filename=stored_filename,
             original_filename=safe_name,
             file_type=file_type,
-            document_type="OTHER",
+            document_type=normalized_doc_type,
             source="USER",
             owner_id=str(current_user["_id"]),
         )
@@ -259,6 +270,7 @@ async def upload_document(
             details={
                 "filename": safe_name,
                 "file_type": file_type,
+                "document_type": normalized_doc_type,
             },
         )
 
@@ -308,6 +320,7 @@ async def upload_document(
             "job_id": f"job_{document_id}",
             "filename": safe_name,
             "file_type": file_type,
+            "document_type": normalized_doc_type,
             "status": document["status"],
             "pipeline_status": "QUEUED",
         }
@@ -317,6 +330,7 @@ async def upload_document(
         "document_id": document_id,
         "filename": safe_name,
         "file_type": file_type,
+        "document_type": normalized_doc_type,
         "status": document["status"],
         "pipeline_status": "UPLOADED" if pipeline_supported else "N/A",
     }

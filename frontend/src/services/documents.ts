@@ -1,4 +1,4 @@
-import type { DocumentMetadata, DocumentUploadResponse } from '../types/api'
+import type { DocumentMetadata, DocumentUploadResponse, SupportedDocumentType } from '../types/api'
 import { AUTH_UNAUTHORIZED_EVENT, ApiError, clearStoredToken, getStoredToken, requestJson } from './apiClient'
 
 export function uploadDocument(
@@ -6,11 +6,13 @@ export function uploadDocument(
   onProgress?: (percent: number) => void,
   autoProcess: boolean = false,
   stageForReview: boolean = false,
+  documentType: SupportedDocumentType = 'OTHER',
 ): Promise<DocumentUploadResponse> {
   const formData = new FormData()
   formData.append('file', file)
 
   const queryParams = new URLSearchParams()
+  if (documentType && documentType !== 'OTHER') queryParams.set('document_type', documentType)
   if (autoProcess) queryParams.set('auto_process', 'true')
   if (stageForReview) queryParams.set('stage_for_review', 'true')
   const queryString = queryParams.toString()
