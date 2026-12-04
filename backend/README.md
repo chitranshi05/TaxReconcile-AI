@@ -46,11 +46,12 @@ example, MongoDB Atlas); Render does not provide a managed MongoDB service.
 Configure the database user's permissions and network access so the backend
 can connect.
 
-The Blueprint generates `JWT_SECRET_KEY`, sets the frontend's API hostname,
-and allows the default frontend origin
+The Blueprint generates `JWT_SECRET_KEY`, configures the frontend API URL as
+`https://tax-reconcile-api.onrender.com`, and allows the default frontend origin
 (`https://tax-reconcile-frontend.onrender.com`). If you change the frontend
-service name or use a custom domain, update `CORS_ORIGINS` on the backend to
-the exact frontend origin, including `https://`.
+or backend service name, update `VITE_API_BASE_URL` in `render.yaml` and
+`CORS_ORIGINS` on the backend to the exact deployed URLs, including
+`https://`.
 
 Render's default filesystem is ephemeral. Uploaded source files will be lost
 after a restart or deploy unless persistent storage is configured. To preserve
