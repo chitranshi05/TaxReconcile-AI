@@ -1,6 +1,18 @@
 
 from app.database.mongodb import get_database
-from app.models.transaction import create_transaction
+from app.models.transaction import ENRICHED_TRANSACTION_FIELDS, create_transaction
+
+
+def _extract_enriched_fields(transaction: dict) -> dict:
+    """Extract optional normalization and classification metadata from a transaction dict."""
+    enriched = {
+        key: transaction[key]
+        for key in ENRICHED_TRANSACTION_FIELDS
+        if key in transaction and transaction[key] is not None
+    }
+    if "classification_confidence" not in enriched and transaction.get("confidence_score") is not None:
+        enriched["classification_confidence"] = transaction["confidence_score"]
+    return enriched
 
 
 def save_valid_transactions(
@@ -24,6 +36,7 @@ def save_valid_transactions(
             credit=transaction.get("credit"),
             balance=transaction.get("balance"),
             source_row=transaction.get("source_row"),
+            enriched_fields=_extract_enriched_fields(transaction),
         )
         for transaction in transactions
     ]

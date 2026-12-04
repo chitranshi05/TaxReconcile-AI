@@ -4,9 +4,7 @@ app/services/processing_pipeline.py
 Central Pipeline Orchestrator for Tax-Reconcile AI.
 
 Automatically runs all processing services in the correct order after a
-document is uploaded. Calling code (the upload endpoint) only needs to do:
-
-    background_tasks.add_task(run_document_pipeline, document_id, owner_id, db)
+document is uploaded or when triggered via /api/pipeline/trigger.
 
 Sequence
 --------
@@ -14,25 +12,18 @@ Sequence
 2.  Extract transactions (CSV / XLSX / JSON).
 3.  Normalize entity descriptions.
 4.  Classify transactions (financial category + tax head).
-5.  Save transactions to MongoDB.
-6.  Run duplicate detection (stored as pipeline metadata).
-7.  Run statistical anomaly detection.
+5.  Save transactions (including normalized & classified metadata) to MongoDB.
+6.  Run duplicate detection and exclude duplicate rows from reconciliation.
+7.  Run statistical IQR anomaly detection.
 8.  Run ML Isolation Forest anomaly detection.
-9.  Run tax rule validation.
-10. If a reconciliation partner exists for the same owner, run reconciliation.
-11. Run TDS discrepancy detection.
-12. Generate findings portfolio.
-13. Calculate confidence scores (per match).
-14. Calculate risk scores (transaction-level + run-level).
-15. Persist all results and mark document PIPELINE_COMPLETE.
-
-Design rules
-------------
-- Never rewrite existing algorithms — this module only *calls* them.
-- All errors are caught per-stage; the pipeline moves to FAILED on fatal errors
-  but logs partial results when possible.
-- Status transitions are written to the document record so the frontend can
-  poll GET /api/documents/{id}/status.
+9.  Run Indian tax rule validation.
+10. If a reconciliation partner exists for the same owner, run reconciliation
+    (with multi-factor match confidence scoring).
+11. Run TDS discrepancy check when explicit TDS fields are present (never
+    mislabeling plain bank/ledger rows as Form 26AS reconciliation).
+12. Generate unified findings portfolio with remediation recommendations.
+13. Calculate transaction-level and reconciliation run-level risk scores.
+14. Persist all results and mark document PIPELINE_COMPLETE.
 """
 
 from __future__ import annotations
@@ -52,7 +43,10 @@ from app.services.ingestion.csv_processor import process_csv_file
 from app.services.ingestion.excel_processor import process_excel_file
 from app.services.ingestion.json_processor import process_json_file
 from app.services.ingestion.entity_normalizer import normalize_transaction_entity
-from app.services.ingestion.transaction_classifier import classify_transactions
+from app.services.ingestion.transaction_classifier import (
+    classify_transactions,
+    summarize_classification,
+)
 from app.services.ingestion.transaction_saver import save_valid_transactions
 from app.services.ingestion.duplicate_detector import detect_duplicates
 from app.services.ingestion.anomaly_detector import detect_anomalies
@@ -64,7 +58,6 @@ from app.services.tax_validation.tds_discrepancy_detector import run_advanced_td
 
 # ── Reconciliation ────────────────────────────────────────────────────────────
 from app.services.reconciliation.reconciliation_engine import reconcile_transactions
-from app.services.reconciliation.confidence_scorer import compute_batch_confidence
 
 # ── Analysis ──────────────────────────────────────────────────────────────────
 from app.services.analysis.finding_generator import FindingGenerator
@@ -72,11 +65,8 @@ from app.services.analysis.risk_scorer import RiskScorer
 
 logger = logging.getLogger(__name__)
 
-UPLOAD_DIR = Path(__file__).resolve().parents[2] / "uploads"
+DEFAULT_UPLOAD_DIR = Path(__file__).resolve().parents[2] / "uploads"
 
-# Pipeline-specific status values written to the document's `pipeline_status` field.
-# The document's main `status` stays PROCESSED once transactions are saved;
-# the extended `pipeline_status` tracks the analysis stages.
 PIPELINE_STATUSES = [
     "QUEUED",
     "EXTRACTING",
@@ -95,13 +85,64 @@ PIPELINE_STATUSES = [
     "PIPELINE_FAILED",
 ]
 
+PIPELINE_PROGRESS: dict[str, int] = {
+    "UPLOADED": 0,
+    "QUEUED": 5,
+    "EXTRACTING": 15,
+    "NORMALIZING": 25,
+    "CLASSIFYING": 35,
+    "SAVING_TRANSACTIONS": 45,
+    "DETECTING_DUPLICATES": 55,
+    "DETECTING_ANOMALIES": 62,
+    "ML_ANOMALY_DETECTION": 70,
+    "TAX_VALIDATION": 78,
+    "RECONCILING": 85,
+    "TDS_ANALYSIS": 90,
+    "GENERATING_FINDINGS": 94,
+    "SCORING_RISK": 98,
+    "PIPELINE_COMPLETE": 100,
+    "PIPELINE_FAILED": 100,
+}
 
-# ── Internal helpers ──────────────────────────────────────────────────────────
+PIPELINE_MESSAGES: dict[str, str] = {
+    "UPLOADED": "Document uploaded; awaiting processing.",
+    "QUEUED": "Queued — waiting for pipeline execution.",
+    "EXTRACTING": "Extracting and validating rows from document.",
+    "NORMALIZING": "Normalizing entity names and banking channels.",
+    "CLASSIFYING": "Classifying transactions into financial categories and tax heads.",
+    "SAVING_TRANSACTIONS": "Persisting normalized transactions to MongoDB.",
+    "DETECTING_DUPLICATES": "Scanning for duplicate transaction signatures.",
+    "DETECTING_ANOMALIES": "Running statistical IQR anomaly detection.",
+    "ML_ANOMALY_DETECTION": "Running Isolation Forest ML anomaly detection.",
+    "TAX_VALIDATION": "Validating Indian Income Tax rules.",
+    "RECONCILING": "Running multi-pass bank-to-ledger reconciliation.",
+    "TDS_ANALYSIS": "Checking TDS discrepancy indicators.",
+    "GENERATING_FINDINGS": "Compiling findings and actionable recommendations.",
+    "SCORING_RISK": "Calculating transaction and reconciliation risk scores.",
+    "PIPELINE_COMPLETE": "All pipeline stages completed successfully.",
+    "PIPELINE_FAILED": "Pipeline encountered an error.",
+}
+
+
+def _resolve_file_path(document: dict, explicit_file_path: str | None = None) -> Path:
+    """Resolve the stored file path, honoring monkeypatched documents.UPLOAD_DIR in tests."""
+    if explicit_file_path:
+        return Path(explicit_file_path)
+    try:
+        from app.api import documents as documents_api
+        upload_dir = getattr(documents_api, "UPLOAD_DIR", DEFAULT_UPLOAD_DIR)
+    except Exception:
+        upload_dir = DEFAULT_UPLOAD_DIR
+    return Path(upload_dir) / document["filename"]
+
 
 def _set_status(db, document_id: str, status: str, extra: dict | None = None) -> None:
-    """Write pipeline_status (and optional extra fields) to the document record."""
+    """Write pipeline_status, progress, and optional extra fields to MongoDB."""
     update: dict[str, Any] = {
         "pipeline_status": status,
+        "pipeline_progress": PIPELINE_PROGRESS.get(status, 0),
+        "pipeline_message": PIPELINE_MESSAGES.get(status, status),
+        "pipeline_job_id": f"job_{document_id}",
         "pipeline_status_updated_at": datetime.now(timezone.utc),
     }
     if extra:
@@ -113,7 +154,7 @@ def _set_status(db, document_id: str, status: str, extra: dict | None = None) ->
 
 
 def _serialize_tx_dates(transactions: list[dict]) -> list[dict]:
-    """Return a copy of transactions with datetime fields converted to ISO strings."""
+    """Return a copy of transactions with datetime/ObjectId fields JSON-safe."""
     result = []
     for tx in transactions:
         t = dict(tx)
@@ -121,87 +162,128 @@ def _serialize_tx_dates(transactions: list[dict]) -> list[dict]:
             val = t.get(key)
             if val is not None and hasattr(val, "isoformat"):
                 t[key] = val.isoformat()
+        if "_id" in t and isinstance(t["_id"], ObjectId):
+            t["_id"] = str(t["_id"])
         result.append(t)
     return result
 
 
-# ── Main pipeline ─────────────────────────────────────────────────────────────
+def _serialize_reconciliation_items(items: list[dict]) -> list[dict]:
+    """Serialize nested bank_transaction / ledger_transaction datetimes for storage."""
+    serialized = []
+    for item in items:
+        row = dict(item)
+        if isinstance(row.get("bank_transaction"), dict):
+            row["bank_transaction"] = _serialize_tx_dates([row["bank_transaction"]])[0]
+        if isinstance(row.get("ledger_transaction"), dict):
+            row["ledger_transaction"] = _serialize_tx_dates([row["ledger_transaction"]])[0]
+        for key in ("transaction_date", "created_at"):
+            val = row.get(key)
+            if val is not None and hasattr(val, "isoformat"):
+                row[key] = val.isoformat()
+        serialized.append(row)
+    return serialized
 
-def run_document_pipeline(document_id: str, owner_id: str) -> None:  # noqa: C901
+
+def run_document_pipeline(
+    document_id: str,
+    owner_id: str,
+    paired_document_id: str | None = None,
+    financial_year: str = "2025-26",
+    file_path: str | None = None,
+) -> dict[str, Any]:
     """
-    Full end-to-end processing pipeline for a single uploaded document.
+    Full end-to-end processing pipeline for an uploaded document.
 
-    Called as a FastAPI BackgroundTask after a successful upload.
-    All stages write their results back to MongoDB so the frontend can
-    retrieve them via dedicated GET endpoints.
+    Called either via FastAPI BackgroundTasks after upload or directly via
+    POST /api/pipeline/trigger. Persists stage status and consolidated results
+    back to MongoDB.
     """
     db = get_database()
-    pipeline_results: dict[str, Any] = {}
+    pipeline_results: dict[str, Any] = {
+        "job_id": f"job_{document_id}",
+        "document_id": document_id,
+        "paired_document_id": paired_document_id,
+        "financial_year": financial_year,
+    }
 
     try:
         # ── 0. Fetch document ─────────────────────────────────────────────────
         document = db.documents.find_one({"_id": ObjectId(document_id)})
         if not document:
             logger.error("Pipeline: document %s not found", document_id)
-            return
+            return {"status": "PIPELINE_FAILED", "error": "Document not found."}
 
         file_type = document.get("file_type", "")
         if file_type not in {"CSV", "XLSX", "JSON"}:
-            _set_status(db, document_id, "PIPELINE_FAILED", {
-                "pipeline_error": f"Unsupported file type for pipeline: {file_type}"
-            })
-            return
+            err = f"Unsupported file type for pipeline: {file_type}"
+            _set_status(db, document_id, "PIPELINE_FAILED", {"pipeline_error": err})
+            return {"status": "PIPELINE_FAILED", "error": err}
 
-        file_path = str(UPLOAD_DIR / document["filename"])
+        resolved_path = str(_resolve_file_path(document, file_path))
 
         # ── 1. Extract ────────────────────────────────────────────────────────
         _set_status(db, document_id, "EXTRACTING")
-        processor = {"CSV": process_csv_file, "XLSX": process_excel_file, "JSON": process_json_file}[file_type]
+        processor = {
+            "CSV": process_csv_file,
+            "XLSX": process_excel_file,
+            "JSON": process_json_file,
+        }[file_type]
         try:
-            extraction = processor(file_path)
+            extraction = processor(resolved_path)
         except Exception as exc:
-            _set_status(db, document_id, "PIPELINE_FAILED", {"pipeline_error": f"Extraction failed: {exc}"})
+            _set_status(
+                db,
+                document_id,
+                "PIPELINE_FAILED",
+                {"pipeline_error": f"Extraction failed: {exc}"},
+            )
             logger.exception("Pipeline extraction failed for %s", document_id)
-            return
+            return {"status": "PIPELINE_FAILED", "error": f"Extraction failed: {exc}"}
 
         raw_transactions: list[dict] = extraction.get("transactions", [])
+        total_rows = extraction.get("total_rows", 0)
+        valid_rows = extraction.get("valid_rows", 0)
+        invalid_rows = extraction.get("invalid_rows", 0)
+
         pipeline_results["extraction"] = {
-            "total_rows": extraction.get("total_rows", 0),
-            "valid_rows": extraction.get("valid_rows", 0),
-            "invalid_rows": extraction.get("invalid_rows", 0),
+            "total_rows": total_rows,
+            "valid_rows": valid_rows,
+            "invalid_rows": invalid_rows,
             "errors": extraction.get("errors", []),
         }
 
         if not raw_transactions:
-            _set_status(db, document_id, "PIPELINE_FAILED", {
-                "pipeline_error": "No valid transactions extracted from document."
-            })
-            return
+            err = "No valid transactions extracted from document."
+            _set_status(db, document_id, "PIPELINE_FAILED", {"pipeline_error": err})
+            return {"status": "PIPELINE_FAILED", "error": err}
 
         # ── 2. Normalize entity descriptions ─────────────────────────────────
         _set_status(db, document_id, "NORMALIZING")
         for tx in raw_transactions:
             try:
                 normalized = normalize_transaction_entity(tx.get("description", ""))
-                tx["normalized_entity"] = normalized.normalized_entity
-                tx["channel"] = normalized.channel
-                tx["counterparty_type"] = normalized.counterparty_type
-                tx["clean_description"] = normalized.clean_description
-            except Exception:
-                pass  # Normalization is best-effort; keep original description
+                tx["normalized_entity"] = normalized.get("normalized_entity")
+                tx["channel"] = normalized.get("channel")
+                tx["counterparty_type"] = normalized.get("counterparty_type")
+                tx["clean_description"] = normalized.get("clean_description")
+            except Exception as exc:
+                logger.warning("Pipeline: normalization failed for tx: %s", exc)
 
         # ── 3. Classify transactions ──────────────────────────────────────────
         _set_status(db, document_id, "CLASSIFYING")
         try:
             classified_transactions = classify_transactions(raw_transactions)
+            classification_summary = summarize_classification(classified_transactions)
         except Exception as exc:
             logger.warning("Pipeline: classification failed for %s: %s", document_id, exc)
-            classified_transactions = raw_transactions  # Fallback to unnclassified
+            classified_transactions = raw_transactions
+            classification_summary = {}
+
+        pipeline_results["classification"] = classification_summary
 
         # ── 4. Save transactions ──────────────────────────────────────────────
         _set_status(db, document_id, "SAVING_TRANSACTIONS")
-
-        # Clean out any prior transactions from a previous failed run
         db.transactions.delete_many({"document_id": document_id, "owner_id": owner_id})
 
         try:
@@ -211,26 +293,26 @@ def run_document_pipeline(document_id: str, owner_id: str) -> None:  # noqa: C90
                 transactions=classified_transactions,
             )
         except Exception as exc:
-            _set_status(db, document_id, "PIPELINE_FAILED", {"pipeline_error": f"Saving transactions failed: {exc}"})
+            err = f"Saving transactions failed: {exc}"
+            _set_status(db, document_id, "PIPELINE_FAILED", {"pipeline_error": err})
             logger.exception("Pipeline: saving transactions failed for %s", document_id)
-            return
+            return {"status": "PIPELINE_FAILED", "error": err}
 
-        # Mark document as PROCESSED (main status) so existing endpoints work
         db.documents.update_one(
             {"_id": ObjectId(document_id)},
-            {"$set": {
-                "status": "PROCESSED",
-                "transaction_count": saved_count,
-                "invalid_row_count": extraction.get("invalid_rows", 0),
-                "processing_errors": extraction.get("errors", []),
-                "processed_at": datetime.now(timezone.utc),
-                "status_updated_at": datetime.now(timezone.utc),
-            }},
+            {
+                "$set": {
+                    "status": "PROCESSED",
+                    "transaction_count": saved_count,
+                    "invalid_row_count": invalid_rows,
+                    "processing_errors": extraction.get("errors", []),
+                    "processed_at": datetime.now(timezone.utc),
+                    "status_updated_at": datetime.now(timezone.utc),
+                }
+            },
         )
-
         pipeline_results["saved_transactions"] = saved_count
 
-        # Reload serialized transactions from DB for analysis stages
         stored_transactions = list(
             db.transactions.find(
                 {"document_id": document_id, "owner_id": owner_id},
@@ -241,19 +323,27 @@ def run_document_pipeline(document_id: str, owner_id: str) -> None:  # noqa: C90
 
         # ── 5. Duplicate detection ────────────────────────────────────────────
         _set_status(db, document_id, "DETECTING_DUPLICATES")
+        deduplicated_transactions = serialized_transactions
         try:
             dup_result = detect_duplicates(serialized_transactions)
+            flagged_for_dups = dup_result.get("flagged_transactions", [])
+            if flagged_for_dups:
+                deduplicated_transactions = [
+                    tx for tx in flagged_for_dups if tx.get("duplicate_status") != "POTENTIAL_DUPLICATE"
+                ]
             pipeline_results["duplicates"] = {
                 "duplicate_count": dup_result.get("duplicate_count", 0),
                 "duplicate_groups_count": dup_result.get("duplicate_groups_count", 0),
                 "unique_count": dup_result.get("unique_count", 0),
+                "excluded_from_reconciliation": len(serialized_transactions) - len(deduplicated_transactions),
             }
         except Exception as exc:
             logger.warning("Pipeline: duplicate detection failed for %s: %s", document_id, exc)
             pipeline_results["duplicates"] = {"error": str(exc)}
 
-        # ── 6. Statistical anomaly detection ─────────────────────────────────
+        # ── 6. Statistical anomaly detection ──────────────────────────────────
         _set_status(db, document_id, "DETECTING_ANOMALIES")
+        anomaly_result: dict[str, Any] = {}
         try:
             anomaly_result = detect_anomalies(transactions=serialized_transactions)
             pipeline_results["anomalies"] = {
@@ -264,52 +354,72 @@ def run_document_pipeline(document_id: str, owner_id: str) -> None:  # noqa: C90
             }
         except Exception as exc:
             logger.warning("Pipeline: anomaly detection failed for %s: %s", document_id, exc)
-            anomaly_result = {}
             pipeline_results["anomalies"] = {"error": str(exc)}
 
         # ── 7. ML Isolation Forest anomaly detection ──────────────────────────
         _set_status(db, document_id, "ML_ANOMALY_DETECTION")
+        ml_result: dict[str, Any] = {}
         try:
             ml_result = run_isolation_forest(transactions=serialized_transactions)
             pipeline_results["ml_anomalies"] = {
+                "ml_available": ml_result.get("ml_available", False),
+                "status": ml_result.get("status", "UNKNOWN"),
                 "total": ml_result.get("total_transactions", 0),
                 "anomaly_count": ml_result.get("anomalous_count", 0),
                 "anomaly_rate": ml_result.get("anomaly_rate", 0.0),
+                "anomalies": ml_result.get("anomalies", []),
             }
         except Exception as exc:
             logger.warning("Pipeline: ML anomaly detection failed for %s: %s", document_id, exc)
-            ml_result = {}
             pipeline_results["ml_anomalies"] = {"error": str(exc)}
 
         # ── 8. Tax rule validation ────────────────────────────────────────────
         _set_status(db, document_id, "TAX_VALIDATION")
+        tax_result: dict[str, Any] = {}
         try:
-            tax_result = validate_tax_records(transactions=serialized_transactions)
+            tax_result = validate_tax_records(
+                transactions=serialized_transactions,
+                financial_year=financial_year,
+            )
+            tax_summary = tax_result.get("summary", {})
             pipeline_results["tax_validation"] = {
-                "total_findings": tax_result.get("summary", {}).get("total_findings", len(tax_result.get("findings", []))),
-                "critical_findings": tax_result.get("summary", {}).get("error_count", 0),
+                "financial_year": tax_summary.get("financial_year", financial_year),
+                "total_findings": tax_summary.get("total_findings", len(tax_result.get("findings", []))),
+                "errors_count": tax_summary.get("errors_count", 0),
+                "warnings_count": tax_summary.get("warnings_count", 0),
+                "tax_readiness_score": tax_summary.get("tax_readiness_score", 100.0),
+                "is_filing_ready": tax_summary.get("is_filing_ready", True),
                 "findings": tax_result.get("findings", []),
             }
         except Exception as exc:
             logger.warning("Pipeline: tax validation failed for %s: %s", document_id, exc)
-            tax_result = {}
             pipeline_results["tax_validation"] = {"error": str(exc)}
 
         # ── 9. Reconciliation (if a partner document exists) ──────────────────
         _set_status(db, document_id, "RECONCILING")
         reconciliation_id: str | None = None
-        recon_result: dict = {}
+        recon_result: dict[str, Any] = {}
         try:
-            # Look for the most recent other PROCESSED document from the same owner
-            partner_doc = db.documents.find_one(
-                {
-                    "owner_id": owner_id,
-                    "status": "PROCESSED",
-                    "_id": {"$ne": ObjectId(document_id)},
-                    "file_type": {"$in": ["CSV", "XLSX", "JSON"]},
-                },
-                sort=[("processed_at", -1)],
-            )
+            partner_doc = None
+            if paired_document_id and ObjectId.is_valid(paired_document_id) and paired_document_id != document_id:
+                partner_doc = db.documents.find_one(
+                    {
+                        "_id": ObjectId(paired_document_id),
+                        "owner_id": owner_id,
+                        "status": "PROCESSED",
+                    }
+                )
+
+            if not partner_doc:
+                partner_doc = db.documents.find_one(
+                    {
+                        "owner_id": owner_id,
+                        "status": "PROCESSED",
+                        "_id": {"$ne": ObjectId(document_id)},
+                        "file_type": {"$in": ["CSV", "XLSX", "JSON"]},
+                    },
+                    sort=[("processed_at", -1)],
+                )
 
             if partner_doc:
                 partner_id = str(partner_doc["_id"])
@@ -321,60 +431,111 @@ def run_document_pipeline(document_id: str, owner_id: str) -> None:  # noqa: C90
                 )
                 partner_serialized = _serialize_tx_dates(partner_transactions)
 
-                if partner_serialized:
+                # Exclude duplicate rows on partner side as well
+                try:
+                    partner_dup = detect_duplicates(partner_serialized)
+                    partner_flagged = partner_dup.get("flagged_transactions", [])
+                    partner_deduped = (
+                        [tx for tx in partner_flagged if tx.get("duplicate_status") != "POTENTIAL_DUPLICATE"]
+                        if partner_flagged
+                        else partner_serialized
+                    )
+                except Exception:
+                    partner_deduped = partner_serialized
+
+                if partner_deduped:
                     recon_result = reconcile_transactions(
-                        bank_transactions=serialized_transactions,
-                        ledger_transactions=partner_serialized,
+                        bank_transactions=deduplicated_transactions,
+                        ledger_transactions=partner_deduped,
+                    )
+                    serialized_matches = _serialize_reconciliation_items(recon_result.get("matches", []))
+                    serialized_bank_only = _serialize_tx_dates(recon_result.get("bank_only", []))
+                    serialized_ledger_only = _serialize_tx_dates(recon_result.get("ledger_only", []))
+
+                    recon_result["matches"] = serialized_matches
+                    recon_result["bank_only"] = serialized_bank_only
+                    recon_result["ledger_only"] = serialized_ledger_only
+
+                    match_scores = [
+                        float(m.get("confidence_score", 0.0))
+                        for m in serialized_matches
+                        if m.get("confidence_score") is not None
+                    ]
+                    avg_match_conf = (
+                        round((sum(match_scores) / len(match_scores)) * 100.0, 1)
+                        if match_scores
+                        else 0.0
                     )
 
-                    # Persist reconciliation record
                     recon_record = {
                         "owner_id": owner_id,
                         "bank_document_id": document_id,
                         "ledger_document_id": partner_id,
                         "bank_filename": document.get("original_filename", document.get("filename")),
                         "ledger_filename": partner_doc.get("original_filename", partner_doc.get("filename")),
-                        "date_tolerance_days": 3,
-                        "amount_tolerance": 0.01,
-                        "fuzzy_threshold": 70,
-                        "semantic_threshold": 0.6,
+                        "date_tolerance_days": 1,
+                        "amount_tolerance": 0.0,
+                        "fuzzy_threshold": 75,
+                        "semantic_threshold": 70,
                         "summary": recon_result.get("summary", {}),
-                        "matches": recon_result.get("matches", []),
-                        "bank_only": recon_result.get("bank_only", []),
-                        "ledger_only": recon_result.get("ledger_only", []),
+                        "matches": serialized_matches,
+                        "bank_only": serialized_bank_only,
+                        "ledger_only": serialized_ledger_only,
                         "triggered_by_pipeline": True,
                         "created_at": datetime.now(timezone.utc),
                     }
                     recon_insert = db.reconciliations.insert_one(recon_record)
                     reconciliation_id = str(recon_insert.inserted_id)
+                    pipeline_results["paired_document_id"] = partner_id
 
                     pipeline_results["reconciliation"] = {
                         "reconciliation_id": reconciliation_id,
                         "partner_document_id": partner_id,
+                        "average_match_confidence_pct": avg_match_conf,
                         "summary": recon_result.get("summary", {}),
                     }
         except Exception as exc:
             logger.warning("Pipeline: reconciliation failed for %s: %s", document_id, exc)
             pipeline_results["reconciliation"] = {"error": str(exc)}
 
-        # ── 10. TDS discrepancy detection ─────────────────────────────────────
+        # ── 10. TDS discrepancy check ─────────────────────────────────────────
         _set_status(db, document_id, "TDS_ANALYSIS")
         try:
-            # Pass transactions as 26AS proxy; real usage would pass Form 26AS entries
-            tds_result = run_advanced_tds_analysis(tds_entries_26as=serialized_transactions)
-            tds_summary = tds_result.get("summary", {})
-            pipeline_results["tds_discrepancies"] = {
-                "total_findings": len(tds_result.get("findings", [])),
-                "total_tds_exposure": tds_summary.get("total_tds_exposure", 0.0),
-                "findings": tds_result.get("findings", []),
-            }
+            tds_tagged_rows = [
+                tx
+                for tx in serialized_transactions
+                if tx.get("tds_amount") is not None or tx.get("section_code") or tx.get("tds_deducted") is not None
+            ]
+            if tds_tagged_rows:
+                tds_result = run_advanced_tds_analysis(
+                    tds_entries_26as=tds_tagged_rows,
+                    financial_year=financial_year,
+                )
+                tds_summary = tds_result.get("summary", {})
+                pipeline_results["tds_discrepancies"] = {
+                    "source_mode": "TRANSACTION_TDS_FIELDS",
+                    "total_findings": len(tds_result.get("findings", [])),
+                    "total_tds_exposure": tds_summary.get("total_tds_exposure", 0.0),
+                    "findings": tds_result.get("findings", []),
+                }
+            else:
+                pipeline_results["tds_discrepancies"] = {
+                    "source_mode": "SKIPPED_NO_26AS_DATA",
+                    "total_findings": 0,
+                    "total_tds_exposure": 0.0,
+                    "findings": [],
+                    "note": (
+                        "Uploaded statement does not contain Form 26AS / TDS section columns. "
+                        "Use POST /api/tax-validation/tds-discrepancy with Form 26AS entries for 26AS-to-ledger reconciliation."
+                    ),
+                }
         except Exception as exc:
             logger.warning("Pipeline: TDS detection failed for %s: %s", document_id, exc)
             pipeline_results["tds_discrepancies"] = {"error": str(exc)}
 
-        # ── 11. Generate findings portfolio ──────────────────────────────────
+        # ── 11. Generate findings portfolio ───────────────────────────────────
         _set_status(db, document_id, "GENERATING_FINDINGS")
-        findings_portfolio: dict = {}
+        findings_portfolio: dict[str, Any] = {}
         try:
             tax_findings_list = pipeline_results.get("tax_validation", {}).get("findings", [])
             findings_portfolio = FindingGenerator.generate_unified_portfolio(
@@ -382,12 +543,17 @@ def run_document_pipeline(document_id: str, owner_id: str) -> None:  # noqa: C90
                 anomaly_result=anomaly_result if anomaly_result else None,
                 tax_validation_findings=tax_findings_list,
             )
+            f_summary = findings_portfolio.get("summary", {})
             pipeline_results["findings"] = {
-                "total_findings": findings_portfolio.get("total_findings", 0),
-                "critical_count": findings_portfolio.get("critical_count", 0),
-                "high_count": findings_portfolio.get("high_count", 0),
-                "portfolio_risk_score": findings_portfolio.get("portfolio_risk_score", 0.0),
-                "action_required": findings_portfolio.get("action_required", False),
+                "total_findings": f_summary.get("total_findings", 0),
+                "total_financial_impact": f_summary.get("total_financial_impact", 0.0),
+                "critical_count": f_summary.get("critical_findings_count", 0),
+                "high_count": f_summary.get("high_findings_count", 0),
+                "medium_count": f_summary.get("medium_findings_count", 0),
+                "low_count": f_summary.get("low_findings_count", 0),
+                "portfolio_risk_score": f_summary.get("average_risk_score", 0.0),
+                "overall_audit_status": f_summary.get("overall_audit_status", "CLEAN"),
+                "action_required": f_summary.get("overall_audit_status") == "ACTION_REQUIRED",
                 "findings": findings_portfolio.get("findings", []),
             }
         except Exception as exc:
@@ -398,34 +564,96 @@ def run_document_pipeline(document_id: str, owner_id: str) -> None:  # noqa: C90
         _set_status(db, document_id, "SCORING_RISK")
         try:
             tx_risk_scores = []
-            for tx in serialized_transactions[:200]:  # Cap at 200 to avoid very slow pipelines
+            for tx in serialized_transactions[:200]:
                 score_result = RiskScorer.score_transaction(tx)
-                tx_risk_scores.append({
-                    "description": tx.get("description", ""),
-                    "amount": tx.get("amount"),
-                    "risk_score": score_result.get("risk_score"),
-                    "risk_tier": score_result.get("risk_tier"),
-                })
+                tx_risk_scores.append(
+                    {
+                        "transaction_id": tx.get("transaction_id"),
+                        "description": tx.get("description", ""),
+                        "amount": tx.get("amount") or tx.get("debit") or tx.get("credit"),
+                        "risk_score": score_result.get("risk_score"),
+                        "risk_tier": score_result.get("risk_tier"),
+                        "risk_factors": score_result.get("risk_factors", []),
+                    }
+                )
 
-            recon_summary_for_scoring = recon_result.get("summary", {}) if recon_result else {}
-            run_risk = RiskScorer.score_reconciliation_run(recon_summary_for_scoring) if recon_summary_for_scoring else {}
+            avg_tx_risk = (
+                round(sum(t["risk_score"] for t in tx_risk_scores) / len(tx_risk_scores), 1)
+                if tx_risk_scores
+                else 0.0
+            )
+            high_risk_count = sum(
+                1 for t in tx_risk_scores if t.get("risk_tier") in ("HIGH", "CRITICAL")
+            )
+
+            run_risk: dict[str, Any] = {}
+            if recon_result:
+                run_risk = RiskScorer.score_reconciliation_run(
+                    summary=recon_result.get("summary", {}),
+                    matches=recon_result.get("matches", []),
+                    bank_only=recon_result.get("bank_only", []),
+                    ledger_only=recon_result.get("ledger_only", []),
+                )
 
             pipeline_results["risk_scoring"] = {
+                "average_transaction_risk_score": avg_tx_risk,
+                "high_risk_transaction_count": high_risk_count,
                 "transaction_risk_scores": tx_risk_scores,
-                "run_risk_score": run_risk.get("risk_score"),
-                "run_risk_grade": run_risk.get("grade"),
-                "run_audit_readiness": run_risk.get("audit_readiness"),
+                "run_risk_score": run_risk.get("overall_risk_score"),
+                "run_health_grade": run_risk.get("health_grade"),
+                "run_risk_level": run_risk.get("risk_level"),
+                "run_risk_breakdown": run_risk.get("risk_breakdown"),
             }
         except Exception as exc:
             logger.warning("Pipeline: risk scoring failed for %s: %s", document_id, exc)
             pipeline_results["risk_scoring"] = {"error": str(exc)}
 
+        # Aggregate headline scores matching frontend PipelineScores shape
+        tax_readiness = float(
+            pipeline_results.get("tax_validation", {}).get("tax_readiness_score", 100.0)
+        )
+        recon_rate = float(
+            pipeline_results.get("reconciliation", {})
+            .get("summary", {})
+            .get("reconciliation_rate", 0.0)
+        )
+        avg_match_conf = float(
+            pipeline_results.get("reconciliation", {}).get("average_match_confidence_pct", 0.0)
+        )
+        valid_ratio = round((valid_rows / total_rows) * 100.0, 1) if total_rows > 0 else 100.0
+        overall_confidence = (
+            round((valid_ratio + avg_match_conf) / 2.0, 1)
+            if recon_result
+            else round((valid_ratio + tax_readiness) / 2.0, 1)
+        )
+        anomaly_rate_pct = round(
+            float(pipeline_results.get("anomalies", {}).get("anomaly_rate", 0.0)) * 100.0, 1
+        )
+
+        pipeline_results["scores"] = {
+            "confidence_score": overall_confidence,
+            "reconciliation_rate": recon_rate,
+            "tax_readiness_score": tax_readiness,
+            "anomaly_risk_score": min(100.0, anomaly_rate_pct),
+            "overall_risk_score": pipeline_results.get("risk_scoring", {}).get(
+                "run_risk_score",
+                pipeline_results.get("risk_scoring", {}).get("average_transaction_risk_score", 0.0),
+            ),
+            "health_grade": pipeline_results.get("risk_scoring", {}).get("run_health_grade"),
+        }
+        pipeline_results["completed_at"] = datetime.now(timezone.utc).isoformat()
+
         # ── 13. Persist all results and mark complete ─────────────────────────
-        _set_status(db, document_id, "PIPELINE_COMPLETE", {
-            "pipeline_results": pipeline_results,
-            "pipeline_completed_at": datetime.now(timezone.utc),
-            "reconciliation_id": reconciliation_id,
-        })
+        _set_status(
+            db,
+            document_id,
+            "PIPELINE_COMPLETE",
+            {
+                "pipeline_results": pipeline_results,
+                "pipeline_completed_at": datetime.now(timezone.utc),
+                "reconciliation_id": reconciliation_id,
+            },
+        )
 
         log_audit_event(
             action="PIPELINE_COMPLETE",
@@ -439,13 +667,18 @@ def run_document_pipeline(document_id: str, owner_id: str) -> None:  # noqa: C90
             },
         )
         logger.info("Pipeline complete for document %s", document_id)
+        return {"status": "PIPELINE_COMPLETE", "results": pipeline_results}
 
     except Exception as exc:
         logger.exception("Pipeline fatal error for document %s: %s", document_id, exc)
         try:
             db = get_database()
-            _set_status(db, document_id, "PIPELINE_FAILED", {
-                "pipeline_error": str(exc),
-            })
+            _set_status(
+                db,
+                document_id,
+                "PIPELINE_FAILED",
+                {"pipeline_error": str(exc)},
+            )
         except Exception:
             pass
+        return {"status": "PIPELINE_FAILED", "error": str(exc)}

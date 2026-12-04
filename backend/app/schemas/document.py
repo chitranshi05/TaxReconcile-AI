@@ -36,5 +36,8 @@ class DocumentMetadataResponse(BaseModel):
     status: str
     owner_id: str
     uploaded_at: Optional[datetime] = None
+    pipeline_status: Optional[str] = None
+    pipeline_progress: Optional[int] = None
+    reconciliation_id: Optional[str] = None
 
     model_config = {"from_attributes": True}

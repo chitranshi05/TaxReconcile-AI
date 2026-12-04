@@ -70,7 +70,12 @@ export async function downloadReconciliationReport(
   const headers: Record<string, string> = {}
   if (token) headers['Authorization'] = `Bearer ${token}`
 
-  const response = await fetch(`/api/reconciliation/${reconciliationId}/report?format=${format}`, {
+  const baseUrl = (import.meta.env.VITE_API_BASE_URL?.trim() || 'http://127.0.0.1:8000').replace(/\/+$/, '')
+  const url = import.meta.env.DEV
+    ? `/api/reconciliation/${reconciliationId}/report?format=${format}`
+    : `${baseUrl}/api/reconciliation/${reconciliationId}/report?format=${format}`
+
+  const response = await fetch(url, {
     headers,
   })
 

@@ -1,11 +1,20 @@
 import { requestJson } from './apiClient'
 
+export interface TaxValidationFinding {
+  rule_id: string
+  category: string
+  severity: string
+  section?: string | null
+  title: string
+  description: string
+  details?: Record<string, unknown>
+  remediation: string
+}
+
 export interface TaxComplianceResult {
-  status: string
   document_id: string
   filename: string
-  total_transactions_audited: number
-  total_findings: number
+  transaction_count: number
   summary: {
     financial_year: string
     assessment_year: string
@@ -17,14 +26,9 @@ export interface TaxComplianceResult {
     tax_readiness_score: number
     findings_by_category_counts: Record<string, number>
   }
-  findings: Array<{
-    category: string
-    severity: string
-    rule_name: string
-    description: string
-    recommendation: string
-    section_reference?: string
-  }>
+  findings: TaxValidationFinding[]
+  findings_by_category?: Record<string, TaxValidationFinding[]>
+  disclaimer?: string
 }
 
 export function getTaxRules(): Promise<{
@@ -36,7 +40,7 @@ export function getTaxRules(): Promise<{
 
 export function validateDocumentTaxCompliance(
   documentId: string,
-  financialYear: string = '2024-25',
+  financialYear: string = '2025-26',
   declaredIncome?: Record<string, number>,
   claimedDeductions?: Record<string, number>,
 ): Promise<TaxComplianceResult> {

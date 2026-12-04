@@ -1,15 +1,45 @@
-import { useState, useEffect } from 'react'
+import { useEffect, useState } from 'react'
 import type { DocumentMetadata } from '../types/api'
-import { listDocuments, getDocumentAnomalies } from '../services/documents'
+import {
+  getDocumentAnomalies,
+  getDocumentTransactions,
+  listDocuments,
+  type StoredTransaction,
+} from '../services/documents'
 import { validateDocumentTaxCompliance, type TaxComplianceResult } from '../services/taxValidation'
+import {
+  explainTransaction,
+  getDocumentFindings,
+  getDocumentMissingIncome,
+  runMLAnomalyDetection,
+  scoreTransactionRisk,
+  type GenerateFindingsResponse,
+  type IsolationForestResponse,
+  type TransactionExplanation,
+  type TransactionRiskScore,
+} from '../services/analysis'
+import { ExplainModal } from '../components/ExplainModal'
 
 export function AnomaliesPage() {
   const [documents, setDocuments] = useState<DocumentMetadata[]>([])
   const [selectedDocId, setSelectedDocId] = useState<string>('')
   const [loading, setLoading] = useState(false)
   const [anomalyResult, setAnomalyResult] = useState<any | null>(null)
+  const [mlResult, setMlResult] = useState<IsolationForestResponse | null>(null)
   const [taxResult, setTaxResult] = useState<TaxComplianceResult | null>(null)
-  const [financialYear, setFinancialYear] = useState<string>('2024-25')
+  const [findingsResult, setFindingsResult] = useState<GenerateFindingsResponse | null>(null)
+  const [missingIncomeResult, setMissingIncomeResult] = useState<{
+    summary: Record<string, unknown>
+    findings: Array<Record<string, unknown>>
+  } | null>(null)
+  const [financialYear, setFinancialYear] = useState<string>('2025-26')
+
+  // Explainability modal state
+  const [explainOpen, setExplainOpen] = useState(false)
+  const [explainLoading, setExplainLoading] = useState(false)
+  const [explainError, setExplainError] = useState('')
+  const [txExplanation, setTxExplanation] = useState<TransactionExplanation | null>(null)
+  const [txRisk, setTxRisk] = useState<TransactionRiskScore | null>(null)
 
   useEffect(() => {
     listDocuments()
@@ -30,20 +60,66 @@ export function AnomaliesPage() {
     Promise.allSettled([
       getDocumentAnomalies(selectedDocId),
       validateDocumentTaxCompliance(selectedDocId, financialYear, { salary: 500000 }, { '80c': 150000 }),
+      getDocumentTransactions(selectedDocId),
+      getDocumentFindings(selectedDocId),
+      getDocumentMissingIncome(selectedDocId),
     ])
-      .then(([anom, tax]) => {
+      .then(async ([anom, tax, txs, findings, missing]) => {
         if (anom.status === 'fulfilled') setAnomalyResult(anom.value)
         if (tax.status === 'fulfilled') setTaxResult(tax.value)
+        if (findings.status === 'fulfilled') setFindingsResult(findings.value)
+        if (missing.status === 'fulfilled') setMissingIncomeResult(missing.value)
+
+        if (txs.status === 'fulfilled' && txs.value.transactions.length >= 5) {
+          try {
+            const ml = await runMLAnomalyDetection(
+              txs.value.transactions as unknown as Array<Record<string, unknown>>,
+            )
+            setMlResult(ml)
+          } catch {
+            setMlResult(null)
+          }
+        } else {
+          setMlResult(null)
+        }
       })
       .finally(() => setLoading(false))
   }, [selectedDocId, financialYear])
+
+  async function handleExplainAnomaly(tx: Record<string, unknown>, extraFlags?: Record<string, unknown>) {
+    setExplainOpen(true)
+    setExplainLoading(true)
+    setExplainError('')
+    setTxExplanation(null)
+    setTxRisk(null)
+
+    const enrichedTx = { ...tx, ...extraFlags }
+    try {
+      const [exp, risk] = await Promise.all([
+        explainTransaction(enrichedTx),
+        scoreTransactionRisk(enrichedTx),
+      ])
+      setTxExplanation(exp)
+      setTxRisk(risk)
+    } catch (err: unknown) {
+      setExplainError(err instanceof Error ? err.message : 'Unable to generate explanation.')
+    } finally {
+      setExplainLoading(false)
+    }
+  }
+
+  const cash269stCount = (taxResult?.findings || []).filter((f) =>
+    String(f.section || '').includes('269ST') || String(f.rule_id || '').includes('269ST'),
+  ).length
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: '24px' }}>
       <div className="ledger-header">
         <div className="ledger-header-text">
           <h1>Statutory Tax & Anomaly Audit</h1>
-          <p>Statistical outlier detection (IQR) and Indian Income Tax Act compliance verification prior to ITR filing.</p>
+          <p>
+            IQR outlier detection, Isolation Forest ML anomalies, missing income surveillance, and Indian Income Tax compliance.
+          </p>
         </div>
       </div>
 
@@ -90,7 +166,9 @@ export function AnomaliesPage() {
         <div className="kpi-item">
           <span className="kpi-label">Tax Readiness Score</span>
           <span className="kpi-value" style={{ color: 'var(--brand-green)' }}>
-            {taxResult?.summary?.tax_readiness_score ? `${taxResult.summary.tax_readiness_score}%` : '95.0%'}
+            {taxResult?.summary?.tax_readiness_score !== undefined
+              ? `${taxResult.summary.tax_readiness_score}%`
+              : '—'}
           </span>
           <span className="kpi-sub">
             {taxResult?.summary?.is_filing_ready ? 'Pre-filing audit cleared' : 'Advisory flags pending'}
@@ -99,33 +177,98 @@ export function AnomaliesPage() {
 
         <div className="kpi-item">
           <span className="kpi-label">Statistical Outliers (IQR)</span>
-          <span className="kpi-value" style={{ color: anomalyResult?.anomalous_transactions_count ? 'var(--semantic-warning)' : 'inherit' }}>
+          <span
+            className="kpi-value"
+            style={{ color: anomalyResult?.anomalous_transactions_count ? 'var(--semantic-warning)' : 'inherit' }}
+          >
             {anomalyResult?.anomalous_transactions_count ?? 0}
           </span>
-          <span className="kpi-sub">Unusually large transaction values</span>
+          <span className="kpi-sub">Rule-based outliers & bursts</span>
         </div>
 
         <div className="kpi-item">
-          <span className="kpi-label">Section 269ST Cash Alerts</span>
-          <span className="kpi-value">0</span>
-          <span className="kpi-sub">Single-day receipts &gt; ₹2,00,000</span>
-        </div>
-
-        <div className="kpi-item">
-          <span className="kpi-label">Statutory Rule Findings</span>
-          <span className="kpi-value" style={{ color: 'var(--accent-brass)' }}>
-            {taxResult?.total_findings ?? 1}
+          <span className="kpi-label">ML Isolation Forest</span>
+          <span
+            className="kpi-value"
+            style={{ color: mlResult?.anomalous_count ? 'var(--semantic-error)' : 'inherit' }}
+          >
+            {mlResult?.anomalous_count ?? 0}
           </span>
-          <span className="kpi-sub">Chapter VI-A deduction proof flags</span>
+          <span className="kpi-sub">
+            {mlResult?.status === 'SUCCESS'
+              ? `${mlResult.anomaly_rate}% multivariate outliers`
+              : mlResult?.notes?.[0] || 'Needs >= 5 rows'}
+          </span>
+        </div>
+
+        <div className="kpi-item">
+          <span className="kpi-label">Section 269ST & Findings</span>
+          <span className="kpi-value" style={{ color: 'var(--accent-brass)' }}>
+            {findingsResult?.summary?.total_findings ?? taxResult?.summary?.total_findings ?? 0}
+          </span>
+          <span className="kpi-sub">{cash269stCount} Section 269ST cash alert(s)</span>
         </div>
       </div>
 
-      {/* Findings Breakdown */}
+      {/* Unified Findings & Recommendations */}
+      {findingsResult && findingsResult.findings.length > 0 && (
+        <div className="paper-panel">
+          <div className="panel-header">
+            <div className="panel-title-group">
+              <h2 className="panel-title">Unified Findings Portfolio & Risk Assessment</h2>
+              <span className="panel-subtitle">
+                Audit Status: {findingsResult.summary.overall_audit_status} · Avg Risk Score:{' '}
+                {findingsResult.summary.average_risk_score}/100
+              </span>
+            </div>
+          </div>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
+            {findingsResult.findings.map((f) => (
+              <div
+                key={f.finding_id}
+                style={{
+                  padding: '12px 16px',
+                  backgroundColor: 'var(--bg-subtle)',
+                  border: '1px solid var(--border-hairline)',
+                  borderRadius: 'var(--radius-sm)',
+                }}
+              >
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px' }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                    <span className="format-pill">{f.finding_id}</span>
+                    {f.statutory_reference && <span className="format-pill">{f.statutory_reference}</span>}
+                    <strong style={{ fontSize: '13px' }}>{f.title}</strong>
+                  </div>
+                  <span
+                    className={`status-badge ${
+                      f.severity === 'CRITICAL' || f.severity === 'HIGH'
+                        ? 'failed'
+                        : f.severity === 'MEDIUM'
+                        ? 'pending'
+                        : 'processed'
+                    }`}
+                  >
+                    {f.severity} · Risk {f.risk_score}
+                  </span>
+                </div>
+                <div style={{ fontSize: '12px', color: 'var(--text-secondary)', marginTop: '6px' }}>
+                  {f.description}
+                </div>
+                <div style={{ fontSize: '11.5px', color: 'var(--brand-green)', marginTop: '4px' }}>
+                  Recommendation: {f.remediation}
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {/* Statutory Tax Findings */}
       <div className="paper-panel">
         <div className="panel-header">
           <div className="panel-title-group">
             <h2 className="panel-title">Statutory Compliance Findings (Indian IT Act)</h2>
-            <span className="panel-subtitle">Audited provisions for {financialYear}</span>
+            <span className="panel-subtitle">Audited provisions for FY {financialYear}</span>
           </div>
         </div>
 
@@ -133,7 +276,7 @@ export function AnomaliesPage() {
           {taxResult?.findings?.length ? (
             taxResult.findings.map((f, i) => (
               <div
-                key={i}
+                key={f.rule_id || i}
                 style={{
                   padding: '14px 18px',
                   backgroundColor: 'var(--bg-subtle)',
@@ -143,8 +286,8 @@ export function AnomaliesPage() {
               >
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
                   <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                    <span className="format-pill">{f.section_reference || f.category}</span>
-                    <strong style={{ fontSize: '13px' }}>{f.rule_name}</strong>
+                    <span className="format-pill">{f.section || f.category}</span>
+                    <strong style={{ fontSize: '13px' }}>{f.title}</strong>
                   </div>
                   <span className={`status-badge ${f.severity === 'ERROR' ? 'failed' : 'pending'}`}>
                     {f.severity}
@@ -154,7 +297,7 @@ export function AnomaliesPage() {
                   {f.description}
                 </div>
                 <div style={{ fontSize: '11.5px', color: 'var(--brand-green)', marginTop: '4px' }}>
-                  Recommendation: {f.recommendation}
+                  Recommendation: {f.remediation}
                 </div>
               </div>
             ))
@@ -174,12 +317,100 @@ export function AnomaliesPage() {
         </div>
       </div>
 
-      {/* Flagged Anomalous Transactions Table */}
+      {/* ML Isolation Forest Log */}
+      {mlResult && mlResult.anomalies && mlResult.anomalies.length > 0 && (
+        <div className="paper-panel">
+          <div className="panel-header">
+            <div className="panel-title-group">
+              <h2 className="panel-title">ML Isolation Forest Anomalies</h2>
+              <span className="panel-subtitle">
+                Unsupervised multivariate outlier scoring across amount, date timing & frequency
+              </span>
+            </div>
+          </div>
+          <div className="table-container">
+            <table className="ledger-table">
+              <thead>
+                <tr>
+                  <th>Date</th>
+                  <th>Narration</th>
+                  <th className="num-col">Amount</th>
+                  <th>ML Score</th>
+                  <th>Explanation</th>
+                  <th style={{ textAlign: 'right' }}>Audit</th>
+                </tr>
+              </thead>
+              <tbody>
+                {mlResult.anomalies.map((tx: Record<string, unknown>, i: number) => (
+                  <tr key={i}>
+                    <td className="mono-cell">{String(tx.transaction_date || '').slice(0, 10)}</td>
+                    <td>{String(tx.description || '—')}</td>
+                    <td className="num-col">
+                      ₹{Math.abs(Number(tx.amount ?? tx.credit ?? tx.debit ?? 0)).toLocaleString('en-IN')}
+                    </td>
+                    <td>
+                      <span className="status-badge failed">
+                        {Number(tx.ml_anomaly_score || 0).toFixed(2)} ({String(tx.ml_severity || 'HIGH')})
+                      </span>
+                    </td>
+                    <td className="mono-cell" style={{ fontSize: '11px' }}>
+                      {String(tx.ml_reason || 'Multivariate outlier')}
+                    </td>
+                    <td style={{ textAlign: 'right' }}>
+                      <button
+                        className="btn btn-secondary btn-sm"
+                        onClick={() => handleExplainAnomaly(tx)}
+                      >
+                        Explain
+                      </button>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+
+      {/* Missing Income Streams */}
+      {missingIncomeResult && missingIncomeResult.findings?.length > 0 && (
+        <div className="paper-panel">
+          <div className="panel-header">
+            <div className="panel-title-group">
+              <h2 className="panel-title">Missing Recurring Income Alerts</h2>
+              <span className="panel-subtitle">Expected periodic inflows or underpayment drops detected</span>
+            </div>
+          </div>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
+            {missingIncomeResult.findings.map((mf, i) => (
+              <div
+                key={i}
+                style={{
+                  padding: '12px 16px',
+                  backgroundColor: 'var(--bg-subtle)',
+                  border: '1px solid var(--border-hairline)',
+                  borderRadius: 'var(--radius-sm)',
+                }}
+              >
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                  <strong style={{ fontSize: '13px' }}>{String(mf.title || mf.finding_type || 'Income Gap')}</strong>
+                  <span className="status-badge pending">{String(mf.severity || 'WARNING')}</span>
+                </div>
+                <div style={{ fontSize: '12px', color: 'var(--text-secondary)', marginTop: '4px' }}>
+                  {String(mf.description || '')}
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {/* Flagged Statistical Anomalies Table */}
       <div className="paper-panel">
         <div className="panel-header">
           <div className="panel-title-group">
-            <h2 className="panel-title">Statistical Anomaly Log</h2>
-            <span className="panel-subtitle">Transactions evaluated via Interquartile Range (IQR) distribution</span>
+            <h2 className="panel-title">Statistical Anomaly Log (IQR)</h2>
+            <span className="panel-subtitle">Transactions evaluated via Interquartile Range distribution</span>
           </div>
         </div>
 
@@ -192,20 +423,21 @@ export function AnomaliesPage() {
                 <th className="num-col">Monetary Amount</th>
                 <th>Flags</th>
                 <th>Statistical Reason</th>
+                <th style={{ textAlign: 'right' }}>Audit</th>
               </tr>
             </thead>
             <tbody>
               {loading ? (
                 <tr>
-                  <td colSpan={5} style={{ textAlign: 'center', padding: '32px' }}>
+                  <td colSpan={6} style={{ textAlign: 'center', padding: '32px' }}>
                     Running anomaly inspection algorithms…
                   </td>
                 </tr>
               ) : !anomalyResult?.anomalies?.length ? (
                 <tr>
-                  <td colSpan={5} style={{ textAlign: 'center', padding: '32px' }}>
+                  <td colSpan={6} style={{ textAlign: 'center', padding: '32px' }}>
                     <div className="empty-state">
-                      <div className="empty-state-title">No anomalies detected</div>
+                      <div className="empty-state-title">No statistical anomalies detected</div>
                       <div className="empty-state-text">
                         All transaction frequencies, round figures, and distribution values are within standard bounds.
                       </div>
@@ -218,7 +450,10 @@ export function AnomaliesPage() {
                     <td className="mono-cell">{an.transaction?.transaction_date?.slice(0, 10)}</td>
                     <td>{an.transaction?.description}</td>
                     <td className="num-col">
-                      ₹{(an.transaction?.amount ?? an.transaction?.deposit ?? an.transaction?.withdrawal ?? 0).toLocaleString()}
+                      ₹
+                      {Math.abs(
+                        an.transaction?.amount ?? an.transaction?.credit ?? an.transaction?.debit ?? 0,
+                      ).toLocaleString('en-IN')}
                     </td>
                     <td>
                       {an.flags?.map((fl: string) => (
@@ -230,6 +465,20 @@ export function AnomaliesPage() {
                     <td className="mono-cell" style={{ fontSize: '11px' }}>
                       {an.reasons?.join('; ')}
                     </td>
+                    <td style={{ textAlign: 'right' }}>
+                      <button
+                        className="btn btn-secondary btn-sm"
+                        onClick={() =>
+                          handleExplainAnomaly(an.transaction as StoredTransaction & Record<string, unknown>, {
+                            is_anomaly: true,
+                            anomaly_flags: an.flags,
+                            anomaly_reasons: an.reasons,
+                          })
+                        }
+                      >
+                        Explain
+                      </button>
+                    </td>
                   </tr>
                 ))
               )}
@@ -237,6 +486,15 @@ export function AnomaliesPage() {
           </table>
         </div>
       </div>
+
+      <ExplainModal
+        isOpen={explainOpen}
+        loading={explainLoading}
+        error={explainError}
+        transactionExplanation={txExplanation}
+        transactionRisk={txRisk}
+        onClose={() => setExplainOpen(false)}
+      />
     </div>
   )
 }

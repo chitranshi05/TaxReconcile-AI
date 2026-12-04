@@ -1,6 +1,7 @@
-import { useState, useEffect } from 'react'
+import { useEffect, useState } from 'react'
 import type { DocumentMetadata } from '../types/api'
 import { listDocuments } from '../services/documents'
+import { listReconciliations, type ReconciliationRun } from '../services/reconciliation'
 import { StatCards } from '../components/StatCards'
 import { UploadPanel } from '../components/UploadPanel'
 import { DocumentsTable } from '../components/DocumentsTable'
@@ -16,13 +17,16 @@ interface DashboardPageProps {
 
 export function DashboardPage({ onNavigate, onUpload, onSelectDocumentForTransactions }: DashboardPageProps) {
   const [documents, setDocuments] = useState<DocumentMetadata[]>([])
+  const [reconciliations, setReconciliations] = useState<ReconciliationRun[]>([])
   const [loading, setLoading] = useState(true)
 
   function load() {
     setLoading(true)
-    listDocuments()
-      .then((docs) => setDocuments(docs))
-      .catch(() => {})
+    Promise.allSettled([listDocuments(), listReconciliations()])
+      .then(([docsRes, recRes]) => {
+        if (docsRes.status === 'fulfilled') setDocuments(docsRes.value)
+        if (recRes.status === 'fulfilled') setReconciliations(recRes.value.reconciliations || [])
+      })
       .finally(() => setLoading(false))
   }
 
@@ -30,7 +34,17 @@ export function DashboardPage({ onNavigate, onUpload, onSelectDocumentForTransac
     load()
   }, [])
 
-  const processedCount = documents.filter((d) => d.status === 'PROCESSED').length
+  const latestRecon = reconciliations[0]?.summary
+  const totalTxFromRecon = latestRecon
+    ? (latestRecon.total_bank_transactions || 0) + (latestRecon.total_ledger_transactions || 0)
+    : documents.filter((d) => d.status === 'PROCESSED').length
+  const matchedCount = latestRecon?.matched_count ?? 0
+  const discrepancyCount = latestRecon
+    ? (latestRecon.bank_only_count || 0) +
+      (latestRecon.ledger_only_count || 0) +
+      (latestRecon.amount_mismatch_count || 0)
+    : 0
+  const reconRate = latestRecon?.reconciliation_rate ?? 0
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: '28px' }}>
@@ -47,13 +61,13 @@ export function DashboardPage({ onNavigate, onUpload, onSelectDocumentForTransac
         </div>
       </div>
 
-      {/* Row 1 – KPI cards with real document counts */}
+      {/* Row 1 – KPI cards driven by real backend records */}
       <StatCards
         totalDocuments={documents.length}
-        totalTransactions={processedCount * 3}
-        matchedCount={2}
-        discrepancyCount={2}
-        reconciliationRate={66.7}
+        totalTransactions={totalTxFromRecon}
+        matchedCount={matchedCount}
+        discrepancyCount={discrepancyCount}
+        reconciliationRate={reconRate}
       />
 
       {/* Row 2 – Upload Intake + Pipeline */}

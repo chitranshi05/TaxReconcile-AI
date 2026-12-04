@@ -13,9 +13,11 @@ export type SupportedUploadFileType = 'CSV' | 'XLSX' | 'XLS' | 'PDF' | 'JSON'
 export interface DocumentUploadResponse {
   message: string
   document_id: string
+  job_id?: string
   filename: string
   file_type: SupportedUploadFileType
   status: string
+  pipeline_status?: string
 }
 
 export interface DocumentMetadata {
@@ -29,6 +31,9 @@ export interface DocumentMetadata {
   owner_id?: string
   uploaded_at?: string
   error_message?: string
+  pipeline_status?: string | null
+  pipeline_progress?: number | null
+  reconciliation_id?: string | null
 }
 
 export interface ApiValidationIssue {

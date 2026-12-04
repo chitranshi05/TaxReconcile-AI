@@ -4,12 +4,14 @@ import { ApiError, requestJson } from './apiClient'
 export function uploadDocument(
   file: File,
   onProgress?: (percent: number) => void,
+  autoProcess: boolean = true,
 ): Promise<DocumentUploadResponse> {
   const formData = new FormData()
   formData.append('file', file)
 
+  const query = autoProcess ? '?auto_process=true' : ''
   const baseUrl = (import.meta.env.VITE_API_BASE_URL?.trim() || 'http://127.0.0.1:8000').replace(/\/+$/, '')
-  const requestUrl = import.meta.env.DEV ? '/api/documents/upload' : `${baseUrl}/api/documents/upload`
+  const requestUrl = import.meta.env.DEV ? `/api/documents/upload${query}` : `${baseUrl}/api/documents/upload${query}`
   const token =
     typeof window !== 'undefined'
       ? localStorage.getItem('token') ||
@@ -124,6 +126,31 @@ export interface StoredTransaction {
   balance: number | null
   source_row: number | null
   created_at: string
+  normalized_entity?: string
+  clean_description?: string
+  channel?: string
+  counterparty_type?: string
+  category?: string
+  sub_category?: string
+  tax_head?: string
+  is_tax_deductible?: boolean | null
+  classification_confidence?: number
+  classification_reason?: string
+}
+
+export function getDocumentStatus(documentId: string): Promise<{
+  document_id: string
+  job_id: string
+  status: string
+  pipeline_status: string
+  progress: number
+  message: string
+  reconciliation_id?: string | null
+  has_results: boolean
+  error?: string | null
+  updated_at?: string | null
+}> {
+  return requestJson(`/api/documents/${documentId}/status`)
 }
 
 export function getDocumentTransactions(documentId: string): Promise<{

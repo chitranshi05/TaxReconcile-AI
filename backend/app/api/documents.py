@@ -34,7 +34,11 @@ from app.database.mongodb import get_database
 from app.models.document import create_document
 from app.schemas.document import DocumentMetadataResponse
 from app.services.auth_dependencies import get_current_user
-from app.services.processing_pipeline import run_document_pipeline
+from app.services.processing_pipeline import (
+    PIPELINE_MESSAGES,
+    PIPELINE_PROGRESS,
+    run_document_pipeline,
+)
 from app.services.ingestion.column_mapper import detect_columns
 from app.services.ingestion.data_validator import validate_transactions
 from app.services.ingestion.inspector import inspect_file
@@ -133,9 +137,13 @@ def _get_owned_document(document_id: str, current_user: dict) -> dict:
 async def upload_document(
     background_tasks: BackgroundTasks,
     file: UploadFile = File(...),
+    auto_process: bool = Query(
+        default=False,
+        description="Automatically run the full analysis pipeline in the background after upload.",
+    ),
     current_user: dict = Depends(get_current_user),
 ):
-    """Upload a financial document and queue it for automated pipeline processing."""
+    """Upload a financial document and optionally queue automated pipeline processing."""
     if not file.filename:
         raise HTTPException(status_code=400, detail="No file selected.")
 
@@ -215,22 +223,45 @@ async def upload_document(
     document_id = str(result.inserted_id)
     owner_id = str(current_user["_id"])
 
-    # Mark pipeline QUEUED and start background processing
-    if file_type in {"CSV", "XLSX", "JSON"}:
+    pipeline_supported = file_type in {"CSV", "XLSX", "JSON"}
+    if auto_process and pipeline_supported:
         get_database().documents.update_one(
             {"_id": result.inserted_id},
-            {"$set": {"pipeline_status": "QUEUED",
-                      "pipeline_status_updated_at": datetime.now(timezone.utc)}},
+            {
+                "$set": {
+                    "pipeline_status": "QUEUED",
+                    "pipeline_progress": PIPELINE_PROGRESS["QUEUED"],
+                    "pipeline_message": PIPELINE_MESSAGES["QUEUED"],
+                    "pipeline_job_id": f"job_{document_id}",
+                    "pipeline_status_updated_at": datetime.now(timezone.utc),
+                }
+            },
         )
-        background_tasks.add_task(run_document_pipeline, document_id, owner_id)
+        background_tasks.add_task(
+            run_document_pipeline,
+            document_id,
+            owner_id,
+            None,
+            "2025-26",
+            str(file_path),
+        )
+        return {
+            "message": "Document uploaded. Processing started in the background.",
+            "document_id": document_id,
+            "job_id": f"job_{document_id}",
+            "filename": safe_name,
+            "file_type": file_type,
+            "status": document["status"],
+            "pipeline_status": "QUEUED",
+        }
 
     return {
-        "message": "Document uploaded. Processing started in the background.",
+        "message": "Document uploaded successfully.",
         "document_id": document_id,
         "filename": safe_name,
         "file_type": file_type,
         "status": document["status"],
-        "pipeline_status": "QUEUED" if file_type in {"CSV", "XLSX", "JSON"} else "N/A",
+        "pipeline_status": "UPLOADED" if pipeline_supported else "N/A",
     }
 
 
@@ -275,6 +306,33 @@ def get_document(
     """Return metadata for a single document (ownership enforced)."""
     document = _get_owned_document(document_id, current_user)
     return _serialize_document(document)
+
+
+@router.get("/{document_id}/status")
+def get_document_status(
+    document_id: str,
+    current_user: dict = Depends(get_current_user),
+):
+    """Return detailed processing and pipeline progress status for a document."""
+    document = _get_owned_document(document_id, current_user)
+    pipeline_status = document.get("pipeline_status") or document.get("status", "UPLOADED")
+    progress = document.get("pipeline_progress")
+    if progress is None:
+        progress = 100 if pipeline_status in {"PROCESSED", "PIPELINE_COMPLETE"} else PIPELINE_PROGRESS.get(pipeline_status, 0)
+
+    updated_at = document.get("pipeline_status_updated_at") or document.get("status_updated_at") or document.get("updated_at")
+    return {
+        "document_id": document_id,
+        "job_id": document.get("pipeline_job_id") or f"job_{document_id}",
+        "status": document.get("status", "UPLOADED"),
+        "pipeline_status": pipeline_status,
+        "progress": progress,
+        "message": document.get("pipeline_message") or PIPELINE_MESSAGES.get(pipeline_status, pipeline_status),
+        "reconciliation_id": document.get("reconciliation_id"),
+        "has_results": bool(document.get("pipeline_results")),
+        "error": document.get("pipeline_error"),
+        "updated_at": updated_at.isoformat() if updated_at and hasattr(updated_at, "isoformat") else updated_at,
+    }
 
 
 # ── Inspect ───────────────────────────────────────────────────────────────────
@@ -788,6 +846,9 @@ def _serialize_document(doc: dict) -> dict:
         "uploaded_at": doc.get("uploaded_at", "").isoformat()
         if doc.get("uploaded_at")
         else None,
+        "pipeline_status": doc.get("pipeline_status"),
+        "pipeline_progress": doc.get("pipeline_progress"),
+        "reconciliation_id": doc.get("reconciliation_id"),
     }
 @router.get("/{document_id}/anomalies")
 def get_document_anomalies(

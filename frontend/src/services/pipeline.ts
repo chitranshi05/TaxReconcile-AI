@@ -5,24 +5,28 @@ export interface PipelineScores {
   reconciliation_rate: number
   tax_readiness_score: number
   anomaly_risk_score: number
+  overall_risk_score?: number | null
+  health_grade?: string | null
 }
 
-export interface PipelineMetrics {
+export interface PipelineExtractionMetrics {
   total_rows: number
-  valid_transactions: number
-  saved_transactions: number
-  duplicate_count: number
-  anomalous_count: number
-  tax_findings_count: number
+  valid_rows: number
+  invalid_rows: number
 }
 
 export interface PipelineFinding {
+  finding_id?: string
   source: string
   severity: string
   category: string
-  rule_name: string
+  title?: string
+  rule_name?: string
   description: string
-  recommendation: string
+  statutory_reference?: string | null
+  remediation?: string
+  recommendation?: string
+  risk_score?: number
 }
 
 export interface PipelineResults {
@@ -30,12 +34,66 @@ export interface PipelineResults {
   document_id: string
   paired_document_id?: string | null
   financial_year: string
-  status: string
+  saved_transactions: number
+  extraction?: PipelineExtractionMetrics
+  duplicates?: {
+    duplicate_count?: number
+    duplicate_groups_count?: number
+    unique_count?: number
+    excluded_from_reconciliation?: number
+  }
+  anomalies?: {
+    anomalous_transactions_count?: number
+    anomaly_rate?: number
+  }
+  ml_anomalies?: {
+    ml_available?: boolean
+    status?: string
+    anomaly_count?: number
+    anomaly_rate?: number
+  }
+  tax_validation?: {
+    total_findings?: number
+    errors_count?: number
+    warnings_count?: number
+    tax_readiness_score?: number
+    is_filing_ready?: boolean
+  }
+  reconciliation?: {
+    reconciliation_id?: string
+    partner_document_id?: string
+    average_match_confidence_pct?: number
+    summary?: {
+      reconciliation_rate?: number
+      matched_count?: number
+      bank_only_count?: number
+      ledger_only_count?: number
+    }
+  }
+  tds_discrepancies?: {
+    source_mode?: string
+    total_findings?: number
+    total_tds_exposure?: number
+    note?: string
+  }
+  findings?: {
+    total_findings?: number
+    critical_count?: number
+    high_count?: number
+    medium_count?: number
+    low_count?: number
+    portfolio_risk_score?: number
+    overall_audit_status?: string
+    findings?: PipelineFinding[]
+  }
+  risk_scoring?: {
+    average_transaction_risk_score?: number
+    high_risk_transaction_count?: number
+    run_risk_score?: number | null
+    run_health_grade?: string | null
+    run_risk_level?: string | null
+  }
   scores: PipelineScores
-  metrics: PipelineMetrics
-  reconciliation?: Record<string, unknown> | null
-  reconciliation_id?: string | null
-  findings: PipelineFinding[]
   completed_at: string
 }
 
@@ -52,140 +110,73 @@ export interface PipelineStatus {
 export async function triggerPipeline(
   documentId: string,
   pairedDocumentId?: string | null,
-  _runInBackground: boolean = false,
-  financialYear: string = '2024-25',
-  onProgress?: (stage: string, progress: number) => void,
+  runInBackground: boolean = true,
+  financialYear: string = '2025-26',
+  onProgress?: (stage: string, progress: number, message?: string) => void,
 ): Promise<{
   message: string
   job_id: string
+  document_id: string
   stage: string
   progress: number
-  results?: PipelineResults
+  results?: PipelineResults | null
 }> {
-  onProgress?.('EXTRACTING', 15)
-  const processRes = await requestJson<{
+  const start = await requestJson<{
     message: string
+    job_id: string
     document_id: string
-    total_rows: number
-    valid_rows: number
-    invalid_rows: number
-    saved_transactions: number
-  }>(`/api/documents/${documentId}/process`, { method: 'POST' })
+    stage: string
+    progress: number
+    results?: PipelineResults | null
+  }>('/api/pipeline/trigger', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      document_id: documentId,
+      paired_document_id: pairedDocumentId ?? null,
+      financial_year: financialYear,
+      run_in_background: runInBackground,
+    }),
+  })
 
-  onProgress?.('NORMALIZING', 35)
+  onProgress?.(start.stage, start.progress, start.message)
 
-  onProgress?.('DEDUPLICATING', 55)
-  const dupRes = await requestJson<{
-    duplicate_count: number
-  }>(`/api/documents/${documentId}/duplicates`).catch(() => ({ duplicate_count: 0 }))
-
-  onProgress?.('RECONCILING', 70)
-  let reconciliationRate = 100
-  let reconciliationId: string | null = null
-  if (pairedDocumentId) {
-    const recRes = await requestJson<{
-      reconciliation_id?: string
-      summary?: { match_percentage?: number }
-    }>('/api/reconciliation', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        bank_document_id: documentId,
-        ledger_document_id: pairedDocumentId,
-      }),
-    }).catch(() => null)
-    if (recRes) {
-      reconciliationId = recRes.reconciliation_id ?? null
-      reconciliationRate = recRes.summary?.match_percentage ?? 100
-    }
+  if (!runInBackground || start.stage === 'PIPELINE_COMPLETE') {
+    return start
   }
 
-  onProgress?.('ANALYZING', 85)
-  const [anomRes, taxRes] = await Promise.all([
-    requestJson<{
-      anomalous_transactions_count: number
-      anomaly_rate: number
-    }>(`/api/documents/${documentId}/anomalies`).catch(() => ({
-      anomalous_transactions_count: 0,
-      anomaly_rate: 0,
-    })),
-    requestJson<{
-      summary?: {
-        total_findings?: number
-        breaches_count?: number
-        warnings_count?: number
-      }
-      findings?: Array<{
-        rule_id?: string
-        section?: string
-        severity?: string
-        title?: string
-        description?: string
-      }>
-    }>(`/api/tax-validation/documents/${documentId}/validate`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ financial_year: financialYear }),
-    }).catch(() => ({
-      summary: { total_findings: 0, breaches_count: 0, warnings_count: 0 },
-      findings: [],
-    })),
-  ])
-
-  onProgress?.('GENERATING_REPORT', 95)
-
-  const taxFindings = (taxRes.findings ?? []).map((f) => ({
-    source: 'TAX_VALIDATION',
-    severity: f.severity ?? 'INFO',
-    category: f.section ?? 'Income Tax',
-    rule_name: f.title ?? f.rule_id ?? 'Tax Rule',
-    description: f.description ?? '',
-    recommendation: 'Review finding in Statutory Tax & Anomaly Surveillance.',
-  }))
-
-  const breaches = taxRes.summary?.breaches_count ?? 0
-  const warnings = taxRes.summary?.warnings_count ?? 0
-  const taxReadiness = Math.max(0, 100 - breaches * 20 - warnings * 5)
-  const anomalyRisk = Math.min(100, Math.round((anomRes.anomaly_rate ?? 0) * 100))
-  const validRatio =
-    processRes.total_rows > 0
-      ? Math.round((processRes.valid_rows / processRes.total_rows) * 100)
-      : 100
-  const confidenceScore = Math.max(0, Math.round((validRatio + taxReadiness) / 2))
-
-  const results: PipelineResults = {
-    job_id: `job_${documentId}`,
-    document_id: documentId,
-    paired_document_id: pairedDocumentId ?? null,
-    financial_year: financialYear,
-    status: 'COMPLETED',
-    scores: {
-      confidence_score: confidenceScore,
-      reconciliation_rate: reconciliationRate,
-      tax_readiness_score: taxReadiness,
-      anomaly_risk_score: anomalyRisk,
-    },
-    metrics: {
-      total_rows: processRes.total_rows,
-      valid_transactions: processRes.valid_rows,
-      saved_transactions: processRes.saved_transactions,
-      duplicate_count: dupRes.duplicate_count ?? 0,
-      anomalous_count: anomRes.anomalous_transactions_count ?? 0,
-      tax_findings_count: taxFindings.length,
-    },
-    reconciliation: null,
-    reconciliation_id: reconciliationId,
-    findings: taxFindings,
-    completed_at: new Date().toISOString(),
-  }
-
+  // Poll live backend status until background task finishes
+  const results = await pollPipelineUntilDone(start.job_id, onProgress)
   return {
     message: 'Pipeline completed successfully.',
-    job_id: results.job_id,
-    stage: 'COMPLETED',
+    job_id: start.job_id,
+    document_id: documentId,
+    stage: 'PIPELINE_COMPLETE',
     progress: 100,
     results,
   }
+}
+
+export async function pollPipelineUntilDone(
+  jobId: string,
+  onProgress?: (stage: string, progress: number, message?: string) => void,
+  maxAttempts: number = 120,
+  intervalMs: number = 700,
+): Promise<PipelineResults> {
+  for (let i = 0; i < maxAttempts; i++) {
+    const status = await getPipelineStatus(jobId)
+    onProgress?.(status.stage, status.progress, status.message)
+
+    if (status.stage === 'PIPELINE_COMPLETE') {
+      const res = await getPipelineResults(jobId)
+      return res.results
+    }
+    if (status.stage === 'PIPELINE_FAILED') {
+      throw new Error(status.error || status.message || 'Pipeline processing failed.')
+    }
+    await new Promise((resolve) => setTimeout(resolve, intervalMs))
+  }
+  throw new Error('Pipeline status polling timed out.')
 }
 
 export function getPipelineStatus(jobId: string): Promise<PipelineStatus> {
@@ -207,7 +198,10 @@ export function getDocumentPipeline(documentId: string): Promise<{
   document_id: string
   stage: string
   progress: number
-  results?: PipelineResults
+  message?: string
+  error?: string | null
+  updated_at?: string | null
+  results?: PipelineResults | null
 }> {
   return requestJson(`/api/pipeline/document/${documentId}`)
 }
