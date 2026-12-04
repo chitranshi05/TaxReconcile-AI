@@ -14,8 +14,8 @@ uploads/
 # Generated reports
 reports/
 
-# ML models
-models/
+# ML models stored at the repository root
+/models/
 
 # IDE
 .vscode/
