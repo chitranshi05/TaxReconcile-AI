@@ -1,5 +1,12 @@
 import type { DocumentMetadata, DocumentUploadResponse, SupportedDocumentType } from '../types/api'
-import { AUTH_UNAUTHORIZED_EVENT, ApiError, clearStoredToken, getStoredToken, requestJson } from './apiClient'
+import {
+  AUTH_UNAUTHORIZED_EVENT,
+  ApiError,
+  clearStoredToken,
+  getApiUrl,
+  getStoredToken,
+  requestJson,
+} from './apiClient'
 
 export function uploadDocument(
   file: File,
@@ -17,8 +24,7 @@ export function uploadDocument(
   if (stageForReview) queryParams.set('stage_for_review', 'true')
   const queryString = queryParams.toString()
   const query = queryString ? `?${queryString}` : ''
-  const baseUrl = (import.meta.env.VITE_API_BASE_URL?.trim() || 'http://127.0.0.1:8000').replace(/\/+$/, '')
-  const requestUrl = import.meta.env.DEV ? `/api/documents/upload${query}` : `${baseUrl}/api/documents/upload${query}`
+  const requestUrl = getApiUrl(`/api/documents/upload${query}`)
   const token = getStoredToken()
 
   return new Promise((resolve, reject) => {

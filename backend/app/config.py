@@ -31,6 +31,9 @@ class Settings:
     # ── File uploads ──────────────────────────────────────────────────────
     # Maximum allowed upload size in bytes.  Default: 20 MB.
     MAX_UPLOAD_BYTES: int = int(os.getenv("MAX_UPLOAD_BYTES", str(20 * 1024 * 1024)))
+    UPLOAD_DIR: Path = Path(
+        os.getenv("UPLOAD_DIR", str(Path(__file__).resolve().parents[1] / "uploads"))
+    ).expanduser()
 
     # ── CORS ──────────────────────────────────────────────────────────────
     # Comma-separated list of origins the browser frontend is served from.

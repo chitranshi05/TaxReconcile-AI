@@ -1,0 +1,46 @@
+services:
+  - type: web
+    name: tax-reconcile-api
+    runtime: python
+    plan: free
+    rootDir: backend
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn app.main:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /health
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.13.4
+      - key: JWT_SECRET_KEY
+        generateValue: true
+      - key: MONGODB_URL
+        sync: false
+      - key: DATABASE_NAME
+        value: tax_reconcile_ai
+      - key: UPLOAD_DIR
+        value: /opt/render/project/src/backend/uploads
+      - key: CORS_ORIGINS
+        value: https://tax-reconcile-frontend.onrender.com
+      - key: API_HOST
+        fromService:
+          name: tax-reconcile-api
+          type: web
+          envVarKey: RENDER_EXTERNAL_HOSTNAME
+
+  - type: web
+    name: tax-reconcile-frontend
+    runtime: static
+    rootDir: frontend
+    buildCommand: npm install && npm run build
+    staticPublishPath: ./dist
+    envVars:
+      - key: NODE_VERSION
+        value: 22.12.0
+      - key: VITE_API_BASE_URL
+        fromService:
+          name: tax-reconcile-api
+          type: web
+          envVarKey: API_HOST
+    routes:
+      - type: rewrite
+        source: /*
+        destination: /index.html

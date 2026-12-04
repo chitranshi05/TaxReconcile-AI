@@ -1,4 +1,10 @@
-import { AUTH_UNAUTHORIZED_EVENT, clearStoredToken, getStoredToken, requestJson } from './apiClient'
+import {
+  AUTH_UNAUTHORIZED_EVENT,
+  clearStoredToken,
+  getApiUrl,
+  getStoredToken,
+  requestJson,
+} from './apiClient'
 
 export interface ReconciliationSummary {
   total_bank_transactions: number
@@ -70,10 +76,7 @@ export async function downloadReconciliationReport(
   const headers: Record<string, string> = {}
   if (token) headers['Authorization'] = `Bearer ${token}`
 
-  const baseUrl = (import.meta.env.VITE_API_BASE_URL?.trim() || 'http://127.0.0.1:8000').replace(/\/+$/, '')
-  const url = import.meta.env.DEV
-    ? `/api/reconciliation/${reconciliationId}/report?format=${format}`
-    : `${baseUrl}/api/reconciliation/${reconciliationId}/report?format=${format}`
+  const url = getApiUrl(`/api/reconciliation/${reconciliationId}/report?format=${format}`)
 
   const response = await fetch(url, {
     headers,

@@ -45,8 +45,20 @@ export class ApiError extends Error {
 }
 
 function getApiBaseUrl(): string {
-  const baseUrl = import.meta.env.VITE_API_BASE_URL?.trim() || 'http://127.0.0.1:8000'
+  const configuredUrl = import.meta.env.VITE_API_BASE_URL?.trim()
+  if (!configuredUrl) {
+    if (import.meta.env.DEV) return 'http://127.0.0.1:8000'
+    throw new ApiError('VITE_API_BASE_URL must be set to the deployed backend URL.', null)
+  }
+
+  const baseUrl = /^[a-z][a-z\d+.-]*:\/\//i.test(configuredUrl)
+    ? configuredUrl
+    : `https://${configuredUrl}`
   return baseUrl.replace(/\/+$/, '')
+}
+
+export function getApiUrl(path: string): string {
+  return import.meta.env.DEV ? path : `${getApiBaseUrl()}${path}`
 }
 
 function isValidationIssue(value: unknown): value is ApiValidationIssue {
@@ -76,8 +88,7 @@ export async function requestJson<TResponse>(
   path: string,
   options: RequestInit = {},
 ): Promise<TResponse> {
-  const baseUrl = getApiBaseUrl()
-  const requestUrl = import.meta.env.DEV ? path : `${baseUrl}${path}`
+  const requestUrl = getApiUrl(path)
   const headers = new Headers(options.headers)
   headers.set('Accept', 'application/json')
 

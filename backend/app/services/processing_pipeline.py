@@ -35,6 +35,7 @@ from typing import Any
 
 from bson import ObjectId
 
+from app.config import settings
 from app.database.mongodb import get_database
 from app.file_formats import SUPPORTED_PIPELINE_FILE_TYPES
 from app.services.audit_service import log_audit_event
@@ -66,7 +67,7 @@ from app.services.analysis.risk_scorer import RiskScorer
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_UPLOAD_DIR = Path(__file__).resolve().parents[2] / "uploads"
+DEFAULT_UPLOAD_DIR = settings.UPLOAD_DIR
 
 PIPELINE_STATUSES = [
     "QUEUED",
