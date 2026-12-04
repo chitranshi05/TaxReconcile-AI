@@ -111,57 +111,60 @@ export function ExplainModal({
             </div>
 
             {/* Classification & Tax Head */}
-            <div style={{ padding: '12px 14px', border: '1px solid var(--border-hairline)', borderRadius: 'var(--radius-sm)' }}>
-              <div className="kpi-label">Classification & Tax Treatment</div>
-              <div style={{ display: 'flex', flexWrap: 'wrap', gap: '8px', margin: '6px 0' }}>
-                <span className="format-pill">{transactionExplanation.classification.category}</span>
-                <span className="format-pill">{transactionExplanation.classification.tax_head}</span>
-                <span className="format-pill">
-                  Confidence: {(transactionExplanation.classification.confidence * 100).toFixed(0)}%
-                </span>
+            {transactionExplanation.classification && (
+              <div style={{ padding: '12px 14px', border: '1px solid var(--border-hairline)', borderRadius: 'var(--radius-sm)' }}>
+                <div className="kpi-label">Classification & Tax Treatment</div>
+                <div style={{ display: 'flex', flexWrap: 'wrap', gap: '8px', margin: '6px 0' }}>
+                  <span className="format-pill">{transactionExplanation.classification.category}</span>
+                  <span className="format-pill">{transactionExplanation.classification.tax_head}</span>
+                  <span className="format-pill">
+                    Confidence: {((transactionExplanation.classification.confidence ?? 0) * 100).toFixed(0)}%
+                  </span>
+                </div>
+                <div style={{ fontSize: '12px', color: 'var(--text-secondary)' }}>
+                  {transactionExplanation.classification.classification_reason}
+                </div>
+                <div style={{ fontSize: '11.5px', color: 'var(--brand-green)', marginTop: '4px' }}>
+                  {transactionExplanation.classification.deductibility_rationale}
+                </div>
               </div>
-              <div style={{ fontSize: '12px', color: 'var(--text-secondary)' }}>
-                {transactionExplanation.classification.classification_reason}
-              </div>
-              <div style={{ fontSize: '11.5px', color: 'var(--brand-green)', marginTop: '4px' }}>
-                {transactionExplanation.classification.deductibility_rationale}
-              </div>
-            </div>
+            )}
 
             {/* Reconciliation & Anomaly */}
             <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '12px' }}>
               <div style={{ padding: '12px', border: '1px solid var(--border-hairline)', borderRadius: 'var(--radius-sm)' }}>
                 <div className="kpi-label">Reconciliation State</div>
                 <div style={{ fontWeight: 600, fontSize: '12.5px', marginTop: '4px' }}>
-                  {transactionExplanation.reconciliation.reconciliation_status}
+                  {transactionExplanation.reconciliation?.reconciliation_status || 'NOT_EVALUATED'}
                 </div>
                 <div style={{ fontSize: '12px', color: 'var(--text-secondary)', marginTop: '4px' }}>
-                  {transactionExplanation.reconciliation.summary}
+                  {transactionExplanation.reconciliation?.summary || 'No reconciliation data available.'}
                 </div>
               </div>
 
               <div style={{ padding: '12px', border: '1px solid var(--border-hairline)', borderRadius: 'var(--radius-sm)' }}>
                 <div className="kpi-label">Anomaly Signals</div>
                 <div style={{ fontWeight: 600, fontSize: '12.5px', marginTop: '4px' }}>
-                  {transactionExplanation.anomaly.is_anomalous
+                  {transactionExplanation.anomaly?.is_anomalous
                     ? `Flagged (${transactionExplanation.anomaly.severity})`
                     : 'Normal Baseline'}
                 </div>
                 <div style={{ fontSize: '12px', color: 'var(--text-secondary)', marginTop: '4px' }}>
-                  {transactionExplanation.anomaly.summary}
+                  {transactionExplanation.anomaly?.summary || 'No anomaly signals recorded.'}
                 </div>
               </div>
             </div>
 
             {/* Risk Factors */}
-            {(transactionRisk?.risk_factors?.length || transactionExplanation.risk_assessment.risk_factors.length) > 0 && (
+            {((transactionRisk?.risk_factors?.length ?? 0) > 0 ||
+              (transactionExplanation.risk_assessment?.risk_factors?.length ?? 0) > 0) && (
               <div style={{ padding: '12px 14px', border: '1px solid var(--border-hairline)', borderRadius: 'var(--radius-sm)' }}>
                 <div className="kpi-label">Statutory & Risk Factors</div>
                 <ul style={{ margin: '6px 0 0 18px', fontSize: '12px', color: 'var(--text-secondary)' }}>
                   {Array.from(
                     new Set([
                       ...(transactionRisk?.risk_factors || []),
-                      ...transactionExplanation.risk_assessment.risk_factors,
+                      ...(transactionExplanation.risk_assessment?.risk_factors || []),
                     ]),
                   ).map((rf, i) => (
                     <li key={i} style={{ marginBottom: '4px' }}>

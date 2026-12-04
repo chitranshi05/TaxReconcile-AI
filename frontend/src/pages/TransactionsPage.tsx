@@ -35,12 +35,12 @@ export function TransactionsPage({ initialDocumentId }: TransactionsPageProps) {
       .then((docs) => {
         const processed = docs.filter((d) => d.status === 'PROCESSED')
         setDocuments(processed)
-        if (!selectedDocId && processed.length > 0 && processed[0]) {
-          setSelectedDocId(processed[0].id)
+        if (processed.length > 0 && processed[0]) {
+          setSelectedDocId((prev) => prev || processed[0]!.id)
         }
       })
       .catch(() => {})
-  }, [selectedDocId])
+  }, [])
 
   useEffect(() => {
     if (!selectedDocId) {

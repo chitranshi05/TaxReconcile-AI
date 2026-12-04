@@ -46,12 +46,12 @@ export function AnomaliesPage() {
       .then((docs) => {
         const proc = docs.filter((d) => d.status === 'PROCESSED')
         setDocuments(proc)
-        if (proc.length > 0 && !selectedDocId && proc[0]) {
-          setSelectedDocId(proc[0].id)
+        if (proc.length > 0 && proc[0]) {
+          setSelectedDocId((prev) => prev || proc[0]!.id)
         }
       })
       .catch(() => {})
-  }, [selectedDocId])
+  }, [])
 
   useEffect(() => {
     if (!selectedDocId) return

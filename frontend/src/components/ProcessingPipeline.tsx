@@ -202,6 +202,17 @@ export function ProcessingPipeline({
   }
 
   const findingsList = lastResults?.findings?.findings || []
+  const scores = lastResults?.scores
+  const healthGrade = scores?.health_grade ?? lastResults?.risk_scoring?.run_health_grade ?? null
+  const confidenceScore =
+    scores?.confidence_score ?? lastResults?.reconciliation?.average_match_confidence_pct ?? 100
+  const taxReadinessScore =
+    scores?.tax_readiness_score ?? lastResults?.tax_validation?.tax_readiness_score ?? 100
+  const riskScore =
+    scores?.overall_risk_score ??
+    lastResults?.risk_scoring?.run_risk_score ??
+    lastResults?.risk_scoring?.average_transaction_risk_score ??
+    0
 
   return (
     <div className="paper-panel">
@@ -345,20 +356,20 @@ export function ProcessingPipeline({
           <div style={{ display: 'flex', alignItems: 'center', gap: '6px', color: 'var(--semantic-success)', fontWeight: 600, fontSize: '13px' }}>
             <CheckIcon size={14} />
             Pipeline Completed
-            {lastResults.scores.health_grade ? ` — Audit Grade ${lastResults.scores.health_grade}` : ''}
+            {healthGrade ? ` — Audit Grade ${healthGrade}` : ''}
           </div>
           <div style={{ display: 'flex', flexWrap: 'wrap', gap: '16px', marginTop: '8px', fontSize: '12px' }}>
             <div>
-              Confidence: <strong>{lastResults.scores.confidence_score}%</strong>
+              Confidence: <strong>{confidenceScore}%</strong>
             </div>
             <div>
-              Tax Readiness: <strong>{lastResults.scores.tax_readiness_score}%</strong>
+              Tax Readiness: <strong>{taxReadinessScore}%</strong>
             </div>
             <div>
-              Risk Score: <strong>{lastResults.scores.overall_risk_score ?? 0}/100</strong>
+              Risk Score: <strong>{riskScore}/100</strong>
             </div>
             <div>
-              Transactions: <strong>{lastResults.saved_transactions}</strong>
+              Transactions: <strong>{lastResults.saved_transactions ?? 0}</strong>
             </div>
             <div>
               ML Outliers: <strong>{lastResults.ml_anomalies?.anomaly_count ?? 0}</strong>

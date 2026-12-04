@@ -243,9 +243,9 @@ export function ReconciliationPage() {
             <div className="kpi-item">
               <span className="kpi-label">Reconciliation Rate</span>
               <span className="kpi-value" style={{ color: 'var(--brand-green)' }}>
-                {summary.reconciliation_rate.toFixed(1)}%
+                {(summary.reconciliation_rate ?? 0).toFixed(1)}%
               </span>
-              <span className="kpi-sub">{summary.matched_count} verified matching pairs</span>
+              <span className="kpi-sub">{summary.matched_count ?? 0} verified matching pairs</span>
             </div>
 
             <div className="kpi-item">
@@ -274,15 +274,15 @@ export function ReconciliationPage() {
                 className="kpi-value"
                 style={{
                   color:
-                    summary.bank_only_count + summary.ledger_only_count > 0
+                    (summary.bank_only_count ?? 0) + (summary.ledger_only_count ?? 0) > 0
                       ? 'var(--semantic-warning)'
                       : 'var(--text-primary)',
                 }}
               >
-                {summary.bank_only_count + summary.ledger_only_count}
+                {(summary.bank_only_count ?? 0) + (summary.ledger_only_count ?? 0)}
               </span>
               <span className="kpi-sub">
-                {summary.bank_only_count} bank-only · {summary.ledger_only_count} ledger-only
+                {summary.bank_only_count ?? 0} bank-only · {summary.ledger_only_count ?? 0} ledger-only
               </span>
             </div>
 
@@ -291,13 +291,13 @@ export function ReconciliationPage() {
               <span
                 className="kpi-value"
                 style={{
-                  color: summary.net_discrepancy !== 0 ? 'var(--semantic-error)' : 'var(--semantic-success)',
+                  color: (summary.net_discrepancy ?? 0) !== 0 ? 'var(--semantic-error)' : 'var(--semantic-success)',
                 }}
               >
-                ₹{Math.abs(summary.net_discrepancy).toLocaleString('en-IN', { minimumFractionDigits: 2 })}
+                ₹{Math.abs(summary.net_discrepancy ?? 0).toLocaleString('en-IN', { minimumFractionDigits: 2 })}
               </span>
               <span className="kpi-sub">
-                {summary.net_discrepancy === 0 ? 'Zero variance (Balanced)' : 'Unreconciled balance differential'}
+                {(summary.net_discrepancy ?? 0) === 0 ? 'Zero variance (Balanced)' : 'Unreconciled balance differential'}
               </span>
             </div>
           </div>
